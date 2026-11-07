@@ -85,6 +85,10 @@ class MultiStore(Store):
         rows = {}
         successes = 0
         for index, store in enumerate(self.stores):
+            # Match all(): write-only secondaries must not scan their corpus.
+            # A standalone/primary store still honours the literal-read contract.
+            if index > 0 and getattr(store, "mirror_only", False):
+                continue
             try:
                 found = store.literal_matches(namespace, query, limit, metadata_filter)
                 successes += 1
