@@ -2342,11 +2342,14 @@ class LogicaMind:
         return out
 
     def diff(self, since: str, until: Optional[str] = None,
-             layers: Optional[List[MemoryLayer]] = None) -> List[Dict[str, Any]]:
+             layers: Optional[List[MemoryLayer]] = None, *,
+             metadata_filter: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """What was learned in a time window [since, until] — a memory changelog."""
         out = []
         since_dt, until_dt = _parse_dt(since), _parse_dt(until)
         for m in self.store.all(self.namespace, layers):
+            if not matches_filter(m, metadata_filter):
+                continue
             if "alias" in (m.tags or []):       # internal entity-alias rows aren't "learned facts"
                 continue
             c = m.created_at or ""

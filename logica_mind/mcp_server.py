@@ -526,7 +526,11 @@ class MCPServer:
         if name == "lm_contradictions":
             return m.contradictions()
         if name == "lm_diff":
-            return m.diff(args["since"], until=args.get("until"))
+            multiuser = os.environ.get("LOGICAOS_MULTIUSER", "0").strip().lower() not in ("0", "false", "no")
+            if multiuser and not self.metadata_scope.get("ownerId"):
+                raise ValueError("owner scope required in multiuser mode")
+            return m.diff(args["since"], until=args.get("until"),
+                          metadata_filter=self.metadata_scope or None)
         if name == "lm_forget":
             return {"deleted": m.forget(memory_id=args.get("id"), query=args.get("query"),
                                       **mutation_scope)}

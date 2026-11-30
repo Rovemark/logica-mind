@@ -11,6 +11,45 @@ def _memory(content, owner, project):
     )
 
 
+def test_mcp_diff_uses_authorized_owner_project_and_preserves_the_window(monkeypatch):
+    import json
+    from logica_mind.mcp_server import MCPServer
+
+    monkeypatch.setenv("LOGICAOS_MULTIUSER", "1")
+    store = InMemoryStore()
+    mind = LogicaMind(namespace="ceo", store=store)
+    fixtures = [
+        ("primeiro registro autorizado", "alice", "alpha", "2026-01-02T00:00:00Z"),
+        ("limite inclusivo autorizado", "alice", "alpha", "2026-01-03T00:00:00Z"),
+        ("fora da janela", "alice", "alpha", "2026-01-04T00:00:00Z"),
+        ("outro projeto", "alice", "beta", "2026-01-02T00:00:00Z"),
+        ("outro dono", "bob", "alpha", "2026-01-02T00:00:00Z"),
+        ("memória legada sem dono", None, "alpha", "2026-01-02T00:00:00Z"),
+    ]
+    for text, owner, project, created in fixtures:
+        memory = _memory(text, owner, project)
+        memory.created_at = created
+        store.add([memory])
+
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "lm_diff", "arguments": {"since": "2026-01-01T00:00:00Z",
+                                           "until": "2026-01-03T00:00:00Z"},
+    }}
+    scoped = MCPServer(mind, remote_url="", metadata_scope={"ownerId": "alice", "project": "alpha"})
+    result = scoped.handle(request)["result"]
+    assert result["isError"] is False
+    entries = json.loads(result["content"][0]["text"])
+    assert [entry["content"] for entry in entries] == [row[0] for row in fixtures[:2]]
+    assert all(set(entry) == {"content", "layer", "created_at"} for entry in entries)
+
+    unscoped = MCPServer(mind, remote_url="")
+    assert unscoped.handle(request)["result"]["isError"] is True
+    monkeypatch.setenv("LOGICAOS_MULTIUSER", "0")
+    solo = unscoped.handle(request)["result"]
+    assert solo["isError"] is False
+    assert len(json.loads(solo["content"][0]["text"])) == 5
+
+
 def test_recall_context_and_forget_are_owner_project_scoped():
     store = InMemoryStore()
     mind = LogicaMind(namespace="ceo", store=store)
@@ -157,6 +196,12 @@ def test_http_multiuser_requires_and_materializes_owner_scope(monkeypatch):
         })
         assert status == 200
         assert payload["result"]["total"] == 1
+        status, payload = call("POST", "/api/mcp/dispatch", {
+            "namespace": "ceo", "name": "lm_diff", "ownerId": "alice", "project": "alpha",
+            "args": {"since": "2000-01-01T00:00:00Z", "ownerId": "bob", "project": "beta"},
+        })
+        assert status == 200
+        assert [entry["content"] for entry in payload["result"]] == ["fato compartilhado"]
         status, payload = call("POST", "/api/mcp/dispatch", {
             "namespace": "ceo", "name": "lm_recall", "args": {"query": "fato", "limit": 10},
             "owner": "bob", "project": "beta",
