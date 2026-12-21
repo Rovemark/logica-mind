@@ -78,6 +78,18 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+
+def _sem_nul(valor):
+    """PostgreSQL text never holds a NUL byte: one NUL anywhere in a body made /api/remember answer 500.
+    Every caller reaches the store through here, so the byte is dropped once, keeping the rest of the text."""
+    if isinstance(valor, str):
+        return valor.replace("\x00", "")
+    if isinstance(valor, list):
+        return [_sem_nul(v) for v in valor]
+    if isinstance(valor, dict):
+        return {_sem_nul(k): _sem_nul(v) for k, v in valor.items()}
+    return valor
+
 def _session_names_path(store) -> str | None:
     p = getattr(store, "path", None)
     if not p or p in (":memory:", ""):
@@ -853,7 +865,7 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                 self._request_body_raw = self.rfile.read(n) if n else b""
                 raw = self._request_body_raw.decode("utf-8")
                 data = json.loads(raw) if raw.strip() else {}
-                return data if isinstance(data, dict) else {}
+                return _sem_nul(data) if isinstance(data, dict) else {}
             except Exception:
                 return {}
 
