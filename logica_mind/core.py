@@ -866,6 +866,26 @@ class LogicaMind:
             done[ns] = n
         return done
 
+    def embed_missing(self, batch: int = 32, limit: int = 20000) -> int:
+        """Give a vector to the memories stored text-only while the embedder was failing.
+        Raises when the embedder still fails; safe to run on every start."""
+        finder = getattr(self.store, "missing_embeddings", None)
+        if not callable(finder):
+            return 0
+        by_ns: Dict[str, List[Any]] = {}
+        for ns, mid, content in finder(limit):
+            by_ns.setdefault(ns, []).append((mid, content or ""))
+        done = 0
+        for ns, rows in by_ns.items():
+            for i in range(0, len(rows), batch):
+                chunk = rows[i:i + batch]
+                vecs = list(self.embedder.embed([c for _, c in chunk]))
+                if len(vecs) != len(chunk):
+                    raise RuntimeError(f"embedder returned {len(vecs)} vectors for {len(chunk)} inputs")
+                self.store.set_embeddings(ns, [(mid, v) for (mid, _), v in zip(chunk, vecs)])
+                done += len(chunk)
+        return done
+
     def get(self, memory_id: str) -> Optional[Memory]:
         return self.store.get(self.namespace, memory_id)
 

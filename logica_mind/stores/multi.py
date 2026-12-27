@@ -292,6 +292,10 @@ class MultiStore(Store):
                 return s.change_token(namespace)
         return None
 
+    def missing_embeddings(self, limit=20000):
+        native = getattr(self.stores[0], "missing_embeddings", None)
+        return native(limit) if callable(native) else []
+
     def set_embeddings(self, namespace, pairs):
         n = 0
         pairs = list(pairs)

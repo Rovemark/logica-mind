@@ -57,10 +57,20 @@ class OnnxEmbedder(Embedder):
                 "(onnxruntime + tokenizers — no torch needed)") from e
         model_path = self._fetch("model.onnx", _FILES["model.onnx"])
         tok_path = self._fetch("tokenizer.json", _FILES["tokenizer.json"])
-        self._tok = Tokenizer.from_file(tok_path)
-        self._tok.enable_truncation(max_length=self.max_length)
-        self._tok.enable_padding()
+        self._tok = self._ready_tokenizer(Tokenizer.from_file(tok_path))
         self._sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+
+    def _ready_tokenizer(self, tok):
+        """tokenizers 1.0 replaced the enable_* methods with settings and encodes only
+        through the compiled copy; 0.x keeps both on the tokenizer itself."""
+        if hasattr(tok, "enable_truncation"):
+            tok.enable_truncation(max_length=self.max_length)
+            tok.enable_padding()
+            return tok
+        from tokenizers import Padding, Truncation      # type: ignore
+        tok.truncation = Truncation(max_length=self.max_length)
+        tok.padding = Padding()
+        return tok.compile()
 
     @property
     def dim(self) -> int:

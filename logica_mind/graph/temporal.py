@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..types import Memory, MemoryLayer, now_iso
 from ..stores.base import Store
-from ..embeddings.base import Embedder
+from ..embeddings.base import Embedder, embed_or_none
 from .types import Edge
 
 _ENT_RE = re.compile(r"[a-z0-9]+")
@@ -306,7 +306,7 @@ class TemporalGraph:
                         object_type=object_type, source_ids=list(source_ids or []))
         mem = _edge_to_memory(new_edge, self.namespace)
         if self.embedder is not None:
-            mem.embedding = self.embedder.embed_one(mem.content)
+            mem.embedding = embed_or_none(self.embedder, mem.content)
         self.store.add([mem])
         return new_edge
 

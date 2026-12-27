@@ -14,7 +14,7 @@ from typing import List, Optional
 
 from ..types import Memory, MemoryLayer
 from ..stores.base import Store
-from ..embeddings.base import Embedder
+from ..embeddings.base import Embedder, embed_or_none
 from ..llm.base import LLM, NullLLM
 from ..continuity.self_model import hide_self_model
 
@@ -84,13 +84,13 @@ class DialecticUserModel:
                 src = Memory(content=text, namespace=self.namespace, layer=MemoryLayer.USER,
                              importance=0.8, tags=["profile-source"])
                 if self.embedder is not None:
-                    src.embedding = self.embedder.embed_one(text[:2000])
+                    src.embedding = embed_or_none(self.embedder, text[:2000])
                 mems.append(src)
                 for f in facts:
                     mm = Memory(content=f, namespace=self.namespace, layer=MemoryLayer.USER,
                                 importance=importance, tags=["observation"])
                     if self.embedder is not None:
-                        mm.embedding = self.embedder.embed_one(f)
+                        mm.embedding = embed_or_none(self.embedder, f)
                     mems.append(mm)
                 self.store.add(mems)
                 try:
@@ -106,7 +106,7 @@ class DialecticUserModel:
             tags=["observation"],
         )
         if self.embedder is not None:
-            m.embedding = self.embedder.embed_one(text)
+            m.embedding = embed_or_none(self.embedder, text)
         self.store.add([m])
         return m
 
@@ -215,7 +215,7 @@ class DialecticUserModel:
             tags=["profile"],
         )
         if self.embedder is not None:
-            profile.embedding = self.embedder.embed_one(text)
+            profile.embedding = embed_or_none(self.embedder, text)
         self.store.add([profile])
         return text
 

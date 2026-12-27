@@ -510,6 +510,15 @@ class PostgresStore(Store):
                 f"UPDATE {_TABELA} SET importance=%s WHERE namespace=%s AND id=%s",
                 [(float(imp), namespace, mid) for (mid, imp) in pairs])
 
+    def missing_embeddings(self, limit: int = 20000) -> list:
+        """(namespace, id, content) of memories that should have a vector and don't.
+        The internal records of the self model never carry one, on purpose."""
+        return list(self._q(
+            f"SELECT namespace, id, content FROM {_TABELA} WHERE embedding IS NULL "
+            "AND content <> '' AND NOT jsonb_exists(metadata, 'continuity') "
+            "AND COALESCE(metadata->>'kind','') NOT IN ('hypothesis','version','current') "
+            "ORDER BY created_at DESC LIMIT %s", (int(limit),)))
+
     def set_embeddings(self, namespace: str, pairs) -> int:
         """Substituição em lote de embeddings — combustível do reembed quando o
         embedder troca de dimensão."""
