@@ -87,6 +87,28 @@ def word_match(query: str, docs: Sequence[str]) -> List[float]:
     return [sum(worth[w] for w in h) / total for h in have]
 
 
+# Small words that turn a sentence into its opposite. They carry no subject, but they matter here.
+_OPPOSITES = frozenset("nao sem com nunca jamais nem not no without with never none".split())
+
+
+def _claim(text: str):
+    plain = fold(text)
+    exact = {t for t in re.findall(r"\w+", plain) if t in _OPPOSITES or t.isdigit() or not t.isascii()}
+    return set(subject_words(text)), exact, set(re.findall(r"(?<=\w )[A-Z]\b", text or ""))
+
+
+def same_fact(a: str, b: str) -> bool:
+    """Do two texts that look alike really say the same? A model puts "meeting on Tuesday at 9"
+    and "meeting on Thursday at 14" almost together: dropping the second as a repeat loses it."""
+    return _claim(a) == _claim(b)
+
+
+def says_it_all(query: str, text: str) -> bool:
+    """Every word that carries the subject of the query is in the text."""
+    wanted, have = set(subject_words(query)), set(subject_words(text))
+    return bool(wanted) and wanted <= have
+
+
 # How far a full match of words carries a memory towards the top.
 WORD_WEIGHT = 0.6
 
@@ -246,7 +268,10 @@ def rank(
             s = lex[i] if lex is not None else 0.0
         if s <= 0.0:
             continue
-        scored.append(SearchResult(memory=m, score=s, components={"similarity": round(s, 4)}))
+        parts = {"similarity": round(s, 4)}
+        if use_vec[i]:
+            parts["meaning"] = round(vec[i], 4)
+        scored.append(SearchResult(memory=m, score=s, components=parts))
     scored.sort(key=lambda r: r.score, reverse=True)
     return scored[:limit]
 

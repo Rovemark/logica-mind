@@ -68,6 +68,8 @@ ALTER TABLE {_TABELA} ADD COLUMN IF NOT EXISTS seq bigint;
 ALTER TABLE {_TABELA} ADD COLUMN IF NOT EXISTS busca tsvector
   GENERATED ALWAYS AS (to_tsvector('simple', lm_unaccent_imm(content))) STORED;
 
+CREATE TABLE IF NOT EXISTS {_TABELA}_vectors (id integer PRIMARY KEY, model text NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_lmpg_ns_layer ON {_TABELA} (namespace, layer);
 CREATE INDEX IF NOT EXISTS idx_lmpg_created  ON {_TABELA} (namespace, created_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_lmpg_dia      ON {_TABELA} (left(created_at, 10));
@@ -295,7 +297,7 @@ class PostgresStore(Store):
              json.dumps(m.source_ids), m.created_at, getattr(m, "seq", None),
              m.access_count, getattr(m, "last_recalled_at", None),
              getattr(m, "surprise_score", 0.0))
-            for m in memories
+            for m in sorted(memories, key=lambda m: m.id)   # rows always locked in the same order: no deadlock
         ]
         with self._pool.connection() as con, con.cursor() as cur:
             cur.executemany(
@@ -405,7 +407,10 @@ class PostgresStore(Store):
             s = float(s)
             if s <= 0.0:
                 continue
-            saida.append(SearchResult(memory=m, score=s, components={"similarity": round(s, 4)}))
+            parts = {"similarity": round(s, 4)}
+            if sims[i] is not None:
+                parts["meaning"] = round(float(sims[i]), 4)
+            saida.append(SearchResult(memory=m, score=s, components=parts))
         saida.sort(key=lambda r: r.score, reverse=True)
         return saida[:limit]
 
@@ -499,7 +504,8 @@ class PostgresStore(Store):
         import datetime as _dt
         agora = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._q(f"UPDATE {_TABELA} SET access_count=access_count+1, last_recalled_at=%s "
-                "WHERE namespace=%s AND id = ANY(%s)", (agora, namespace, list(ids)), fetch="count")
+                f"WHERE id IN (SELECT id FROM {_TABELA} WHERE namespace=%s AND id = ANY(%s) ORDER BY id FOR UPDATE)",
+                (agora, namespace, list(ids)), fetch="count")
 
     def bump_importance(self, namespace: str, pairs) -> None:
         """Só UPDATE da importância, NÃO toca no embedding. O add() gravaria
@@ -509,7 +515,7 @@ class PostgresStore(Store):
         with self._pool.connection() as con, con.cursor() as cur:
             cur.executemany(
                 f"UPDATE {_TABELA} SET importance=%s WHERE namespace=%s AND id=%s",
-                [(float(imp), namespace, mid) for (mid, imp) in pairs])
+                [(float(imp), namespace, mid) for (mid, imp) in sorted(pairs, key=lambda p: p[0])])
 
     def missing_embeddings(self, limit: int = 20000) -> list:
         """(namespace, id, content) of memories that should have a vector and don't.
@@ -527,13 +533,114 @@ class PostgresStore(Store):
             if not e or not getattr(self, "tem_vetor", False) or len(e) != self.dims:
                 return None
             return "[" + ",".join(f"{float(x):.7g}" for x in e) + "]"
-        linhas = [(_pack_embedding(v), _vec(v), namespace, mid) for mid, v in pairs]
+        linhas = [(_pack_embedding(v), _vec(v), namespace, mid) for mid, v in sorted(pairs, key=lambda p: p[0])]
         if not linhas:
             return 0
         with self._pool.connection() as con, con.cursor() as cur:
             cur.executemany(f"UPDATE {_TABELA} SET embedding=%s, vec=%s::vector "
                             "WHERE namespace=%s AND id=%s", linhas)
         return len(linhas)
+
+    # ---- vectors of another model, prepared beside the ones in use -----------
+    # Two models never share a vector space. The new vectors are written to their own
+    # columns while the old ones keep answering, and change places in one transaction:
+    # the search is never half in one model and half in the other. Which model the
+    # vectors belong to is kept IN the database, so a restored copy still knows it.
+    def vector_model(self) -> Optional[str]:
+        r = self._q(f"SELECT model FROM {_TABELA}_vectors WHERE id=1", fetch="one")
+        return r[0] if r else None
+
+    def set_vector_model(self, model: str) -> None:
+        self._q(f"INSERT INTO {_TABELA}_vectors (id, model) VALUES (1, %s) "
+                "ON CONFLICT (id) DO UPDATE SET model=excluded.model", (model,), fetch=None)
+
+    def has_vectors(self) -> bool:
+        return bool(self._q(f"SELECT 1 FROM {_TABELA} WHERE embedding IS NOT NULL LIMIT 1", fetch="one"))
+
+    def _patient(self, *steps) -> None:
+        """Steps that may outlast the limits of the role (a large index, a short lock)."""
+        with self._pool.connection() as con:
+            try:
+                con.execute("SET statement_timeout = 0")
+                for sql in steps:
+                    con.execute(sql)
+            finally:
+                con.execute("RESET statement_timeout")
+
+    def _has_column(self, name: str) -> bool:
+        return bool(self._q("SELECT 1 FROM pg_attribute WHERE attrelid=%s::regclass AND attname=%s "
+                            "AND NOT attisdropped", (_TABELA, name), fetch="one"))
+
+    def open_new_vectors(self, model: str) -> None:
+        """Columns for the vectors of `model`. What an interrupted run already did is kept."""
+        note = f"SELECT obj_description('{_TABELA}_vectors'::regclass)"
+        if self._has_column("new_embedding") and (self._q(note, fetch="one") or [None])[0] != model:
+            self.drop_new_vectors()
+        steps = [f"ALTER TABLE {_TABELA} ADD COLUMN IF NOT EXISTS new_embedding bytea",
+                 f"ALTER TABLE {_TABELA} ADD COLUMN IF NOT EXISTS new_mark text"]
+        if self.tem_vetor:
+            steps.append(f"ALTER TABLE {_TABELA} ADD COLUMN IF NOT EXISTS new_vec vector({self.dims})")
+        self._patient(*steps, f"COMMENT ON TABLE {_TABELA}_vectors IS '" + model.replace("'", "") + "'")
+
+    def drop_new_vectors(self) -> None:
+        self._patient(*[f"ALTER TABLE {_TABELA} DROP COLUMN IF EXISTS {c}" for c in ("new_embedding", "new_vec", "new_mark")])
+
+    _BEHIND = "embedding IS NOT NULL AND new_mark IS DISTINCT FROM md5(content)"
+
+    def without_new_vector(self) -> list:
+        """Ids whose text has no vector of the new model yet, most recent first."""
+        return [r[0] for r in self._q(f"SELECT id FROM {_TABELA} WHERE {self._BEHIND} ORDER BY created_at DESC NULLS LAST")]
+
+    def texts_of(self, ids) -> list:
+        return list(self._q(f"SELECT id, content FROM {_TABELA} WHERE id = ANY(%s)", (list(ids),)))
+
+    def put_new_vectors(self, rows) -> None:
+        """rows = [(id, text the vector was made from, vector), …]"""
+        vec = ", new_vec=%s::vector" if self.tem_vetor else ""
+        lines = []
+        for mid, text, v in rows:
+            line = [_pack_embedding(v), text]
+            if vec:
+                line.append("[" + ",".join(f"{float(x):.7g}" for x in v) + "]")
+            lines.append((*line, mid))
+        # one row per transaction: holding several would deadlock with who is reading (`touch`)
+        with self._pool.connection() as con:
+            for line in lines:
+                con.execute(f"UPDATE {_TABELA} SET new_embedding=%s, new_mark=md5(%s){vec} WHERE id=%s", line)
+
+    def index_new_vectors(self) -> None:
+        if self.tem_vetor:
+            self._patient("DROP INDEX IF EXISTS idx_lmpg_new_vec",
+                          f"CREATE INDEX CONCURRENTLY idx_lmpg_new_vec ON {_TABELA} "
+                          "USING hnsw (new_vec vector_cosine_ops) WITH (m = 16, ef_construction = 64)")
+
+    def use_new_vectors(self, model: str) -> int:
+        """The new vectors take the place of the old ones, all at once. Returns the moment
+        (transaction) of the change, for `touched_since`."""
+        with self._pool.connection() as con, con.transaction():
+            con.execute("SET LOCAL statement_timeout = '60s'")
+            con.execute("SET LOCAL lock_timeout = '5s'")
+            con.execute(f"LOCK TABLE {_TABELA} IN ACCESS EXCLUSIVE MODE")
+            # written or rewritten in the last instant: text only, `embed_missing` gives the vector
+            clean = "new_embedding=NULL" + (", new_vec=NULL" if self.tem_vetor else "")
+            con.execute(f"UPDATE {_TABELA} SET {clean} WHERE new_embedding IS NOT NULL "
+                        "AND (embedding IS NULL OR new_mark IS DISTINCT FROM md5(content))")
+            for old, new in (("embedding", "new_embedding"), *([("vec", "new_vec")] if self.tem_vetor else [])):
+                con.execute(f"ALTER TABLE {_TABELA} DROP COLUMN {old}")
+                con.execute(f"ALTER TABLE {_TABELA} RENAME COLUMN {new} TO {old}")
+            con.execute(f"ALTER TABLE {_TABELA} DROP COLUMN new_mark")
+            if self.tem_vetor:
+                con.execute("DROP INDEX IF EXISTS idx_lmpg_vec")
+                con.execute("ALTER INDEX idx_lmpg_new_vec RENAME TO idx_lmpg_vec")
+            con.execute(f"INSERT INTO {_TABELA}_vectors (id, model) VALUES (1, %s) "
+                        "ON CONFLICT (id) DO UPDATE SET model=excluded.model", (model,))
+            return int(con.execute("SELECT txid_current()").fetchone()[0])
+
+    def touched_since(self, moment: int) -> list:
+        """(namespace, id, text) written after `moment`: a write that was on its way during the
+        change may carry a vector of the old model."""
+        return list(self._q(f"SELECT namespace, id, content FROM {_TABELA} WHERE embedding IS NOT NULL "
+                            "AND age(xmin) < age((%s::bigint & 4294967295)::text::xid)", (int(moment),)))
 
     def change_token(self, namespace=None) -> str:
         """Marca barata que muda quando o dado muda — alimenta cache de leitura.

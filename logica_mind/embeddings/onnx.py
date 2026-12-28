@@ -4,29 +4,43 @@ True semantic embeddings WITHOUT torch: onnxruntime + tokenizers are ~50MB of
 wheels (vs ~2GB for the torch stack), so a lean client gets real semantic recall
 out of the box. Default model: all-MiniLM-L6-v2 exported to ONNX (384 dims,
 mean-pooled + L2-normalised — the exact same vectors as LocalEmbedder).
+MULTILINGUAL has the same size and understands Portuguese and other languages; two
+models never share a vector space, so changing it goes through `vector_switch`.
 
-The model files (~90MB) auto-download once from Hugging Face into
+The model files (~90 to 135MB) auto-download once from Hugging Face into
 ~/.cache/logica-mind/onnx/<model>/ — no network use after that.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import urllib.request
 from typing import List, Optional
 
 from .base import Embedder
 
-_HF = "https://huggingface.co/{repo}/resolve/main/{path}"
+_HF = "https://huggingface.co/{repo}/resolve/{revision}/{path}"
 _DEFAULT_REPO = "Xenova/all-MiniLM-L6-v2"
 _FILES = {"model.onnx": "onnx/model.onnx", "tokenizer.json": "tokenizer.json"}
+ENGLISH = _DEFAULT_REPO
+MULTILINGUAL = "Xenova/paraphrase-multilingual-MiniLM-L12-v2"
+# A pinned model is always the same file: exact revision and exact content.
+_PINNED = {
+    MULTILINGUAL: {
+        "revision": "2c4055b12046f11709e9df2c122e59ffbdc2f900",
+        "model.onnx": ("onnx/model_quantized.onnx", "66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc"),
+        "tokenizer.json": ("tokenizer.json", "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441"),
+    },
+}
 
 
 class OnnxEmbedder(Embedder):
     name = "onnx"
 
     def __init__(self, repo: str = _DEFAULT_REPO, dim: Optional[int] = None,
-                 cache_dir: Optional[str] = None, max_length: int = 256):
+                 cache_dir: Optional[str] = None, max_length: int = 256, threads: int = 0):
         self.repo = repo
+        self.threads = threads                          # 0 = the runtime decides
         self._dim = dim or 384
         self.max_length = max_length
         self.cache_dir = cache_dir or os.path.join(
@@ -35,14 +49,33 @@ class OnnxEmbedder(Embedder):
         self._tok = None
 
     # ---- lazy setup ----------------------------------------------------------
+    @property
+    def model(self) -> str:
+        return self.repo
+
+    @property
+    def downloaded(self) -> bool:
+        return all(os.path.exists(os.path.join(self.cache_dir, f)) for f in _FILES)
+
     def _fetch(self, fname: str, remote: str) -> str:
         path = os.path.join(self.cache_dir, fname)
         if not os.path.exists(path):
             os.makedirs(self.cache_dir, exist_ok=True)
-            url = _HF.format(repo=self.repo, path=remote)
-            tmp = path + ".part"
-            urllib.request.urlretrieve(url, tmp)        # nosec - fixed HF host
-            os.replace(tmp, path)
+            pinned = _PINNED.get(self.repo) or {}
+            remote, expected = pinned.get(fname, (remote, None))
+            url = _HF.format(repo=self.repo, revision=pinned.get("revision", "main"), path=remote)
+            tmp, seen = f"{path}.{os.getpid()}.part", hashlib.sha256()
+            try:
+                with urllib.request.urlopen(url, timeout=60) as src, open(tmp, "wb") as out:  # nosec - fixed HF host
+                    for block in iter(lambda: src.read(1 << 20), b""):
+                        seen.update(block)
+                        out.write(block)
+                if expected and seen.hexdigest() != expected:
+                    raise RuntimeError(f"{self.repo}/{fname}: the downloaded file is not the expected one")
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
         return path
 
     def _ensure(self):
@@ -58,7 +91,10 @@ class OnnxEmbedder(Embedder):
         model_path = self._fetch("model.onnx", _FILES["model.onnx"])
         tok_path = self._fetch("tokenizer.json", _FILES["tokenizer.json"])
         self._tok = self._ready_tokenizer(Tokenizer.from_file(tok_path))
-        self._sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        options = ort.SessionOptions()
+        if self.threads:
+            options.intra_op_num_threads = self.threads
+        self._sess = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
 
     def _ready_tokenizer(self, tok):
         """tokenizers 1.0 replaced the enable_* methods with settings and encodes only

@@ -278,13 +278,14 @@ class LogicaMind:
         if not embedding:
             return None
         from ._vector import cosine
+        from .stores.base import same_fact
         hits = self.store.search(self.namespace, embedding, content, [layer], 10, scope_filter or None)
         best_mem, best_sim = None, 0.0
         for h in hits:
             emb = getattr(h.memory, "embedding", None)
             if emb and len(emb) == len(embedding):
                 sim = cosine(embedding, emb)
-                if sim > best_sim:
+                if sim > best_sim and same_fact(content, h.memory.content or ""):
                     best_sim, best_mem = sim, h.memory
         return best_mem if best_sim >= self.dedup_threshold else None
 
@@ -605,6 +606,13 @@ class LogicaMind:
         return out
 
     # ---- read --------------------------------------------------------------
+    def _steady(self, ask):
+        """Run `ask` (embed and search), again if the model behind the vectors changed in the
+        middle: a question of the old model against vectors of the new one finds nothing."""
+        turn = getattr(self.embedder, "turn", None)
+        out = ask()
+        return out if turn is None or self.embedder.turn == turn else ask()
+
     def recall(
         self,
         query: str,
@@ -642,11 +650,13 @@ class LogicaMind:
                                  f"metadata_filter['category']={flt['category']!r}")
             flt["category"] = category
 
-        q_emb = query_embedding if query_embedding is not None else self._embed_query(query)
         # overfetch enough to feed both dedup and the reranker pool
         pool_size = max(limit * 4, self.rerank_pool if self.reranker else 0)
         # the agents' self-model stays out unless the caller asks for it (hide_self_model)
-        raw = self.store.search(self.namespace, q_emb, query, layers, pool_size, hide_self_model(flt))
+        def ask():
+            emb = query_embedding if query_embedding is not None else self._embed_query(query)
+            return emb, self.store.search(self.namespace, emb, query, layers, pool_size, hide_self_model(flt))
+        q_emb, raw = self._steady(ask)
         self._check_dim(q_emb, raw)
 
         # entity-boosted retrieval: graph entities mentioned in the query lift
@@ -957,12 +967,11 @@ class LogicaMind:
         # namespace (the local sentence-transformer is ~80ms) made recall across 254
         # namespaces take ~20s. All namespace views share this mind's embedder, so the
         # vector is identical everywhere.
-        q_emb = self._embed_query(query.strip()) if query and query.strip() else None
-        merged: List[SearchResult] = []
-        for ns in namespaces:
-            merged.extend(self.for_namespace(ns).recall(
-                query, layers=layers, limit=limit, query_embedding=q_emb,
-                metadata_filter=metadata_filter))
+        def ask():
+            q_emb = self._embed_query(query.strip()) if query and query.strip() else None
+            return [r for ns in namespaces for r in self.for_namespace(ns).recall(
+                query, layers=layers, limit=limit, query_embedding=q_emb, metadata_filter=metadata_filter)]
+        merged: List[SearchResult] = self._steady(ask)
         merged.sort(key=lambda r: r.score, reverse=True)
         return merged[:limit]
 
@@ -1460,6 +1469,7 @@ class LogicaMind:
                 return 0
             return 1 if self.store.delete(self.namespace, memory_id) else 0
         if query:
+            from .stores.base import says_it_all
             q_emb = self._embed_query(query)
             hits = self.store.search(
                 self.namespace, q_emb, query, layers, 50,
@@ -1467,7 +1477,10 @@ class LogicaMind:
             )
             n = 0
             for h in hits:
-                if h.score >= threshold and _mutable_in_scope(h.memory, metadata_filter, protect_internal=protect_internal):
+                # Closeness alone never deletes: the memory must say every word asked about.
+                near = (h.components or {}).get("meaning", h.score)
+                if near >= threshold and says_it_all(query, h.memory.content or "") and _mutable_in_scope(
+                        h.memory, metadata_filter, protect_internal=protect_internal):
                     n += int(self.store.delete(self.namespace, h.memory.id))
             return n
         if contains is not None or metadata_filter:
