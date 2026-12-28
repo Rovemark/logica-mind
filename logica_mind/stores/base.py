@@ -109,6 +109,9 @@ def says_it_all(query: str, text: str) -> bool:
     return bool(wanted) and wanted <= have
 
 
+# The importance that use alone can give to a memory.
+USED_IMPORTANCE = 0.6
+
 # How far a full match of words carries a memory towards the top.
 WORD_WEIGHT = 0.6
 

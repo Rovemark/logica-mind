@@ -58,3 +58,30 @@ def test_a_common_word_alone_is_not_a_match():
     full, one = word_match("contrato com a transportadora", ["contrato com a transportadora vence em junho", "contrato de aluguel"])
     assert full == 1.0 and one < 0.6
     assert blend(0.5, 0.0) == 0.5 and blend(0.5, 1.0) <= 1.0
+
+
+def test_a_memory_seen_many_times_does_not_win_every_question(tmp_path):
+    """Every recall counts its own results: without a limit the wrong ones feed themselves."""
+    mind = LogicaMind(store=SQLiteStore(str(tmp_path / "a.db")), embedder=Confused(), namespace="t", track_access=False)
+    for text in [RIGHT, *NOISE]:
+        mind.remember(text)
+    wrong = [m.id for m in mind.store.all("t") if m.content != RIGHT]
+    for _ in range(200):
+        mind.store.touch("t", wrong)
+    assert mind.recall(ASK, limit=5)[0].memory.content == RIGHT
+    mind.store.bump_importance("t", [(i, 1.0) for i in wrong])      # what older versions left behind
+    assert RIGHT in [r.memory.content for r in mind.recall(ASK, limit=2)]
+
+
+def test_use_raises_the_importance_only_up_to_a_ceiling(tmp_path):
+    from logica_mind.dreaming import Dreamer
+    mind = LogicaMind(store=SQLiteStore(str(tmp_path / "a.db")), embedder=Confused(), namespace="t", track_access=False)
+    for text in NOISE[:2]:
+        mind.remember(text)
+    used, decided = mind.store.all("t")
+    mind.store.bump_importance("t", [(decided.id, 0.95)])
+    for _ in range(30):
+        mind.store.touch("t", [used.id, decided.id])
+        Dreamer(mind, prune=False, synthesize_user=False).run()
+    now = {m.id: round(m.importance, 2) for m in mind.store.all("t")}
+    assert now == {used.id: 0.6, decided.id: 0.95}

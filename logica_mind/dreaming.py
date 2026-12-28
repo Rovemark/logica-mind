@@ -20,6 +20,7 @@ from dataclasses import dataclass, asdict, field
 from typing import List, Optional, TYPE_CHECKING
 
 from .types import Memory, MemoryLayer, now_iso
+from .stores.base import USED_IMPORTANCE
 from ._vector import recency_score
 from .core import _age_seconds
 
@@ -331,8 +332,9 @@ class Dreamer:
         for mem in m.store.all(m.namespace, with_embeddings=False):
             if mem.access_count <= 0:
                 continue
-            boost = min(0.30, mem.access_count * 0.02)
-            new_imp = min(1.0, mem.importance + boost)
+            # up to a ceiling: this runs every cycle on the same count, and without one every
+            # memory that ever came up in a search ended as important as a decision
+            new_imp = min(USED_IMPORTANCE, mem.importance + min(0.30, mem.access_count * 0.02))
             if new_imp > mem.importance:
                 mem.importance = new_imp
                 changed.append(mem)

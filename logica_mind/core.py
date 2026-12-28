@@ -668,6 +668,7 @@ class LogicaMind:
         if boost_ents and self.graph_boost > 0:
             nbr_ents = self._graph_neighborhood(self._query_entity_names(query))[0] - boost_ents
 
+        from .stores.base import USED_IMPORTANCE
         from .types import now_iso
         import math
         _now = now_iso()
@@ -688,11 +689,13 @@ class LogicaMind:
             sim = r.components.get("similarity", r.score)
             rec = recency_score(_age_seconds(r.memory.created_at), self.half_life_days)
             imp = r.memory.importance
-            final = w_sim * sim + w_imp * imp + w_rec * rec
-            # frequency boost — often-recalled memories rank up. log-leveled and
-            # zero when never accessed, so it's a no-op on a fresh store (benchmark)
+            # what older versions raised to the maximum only for having come up before
+            weight = min(imp, USED_IMPORTANCE) if r.memory.access_count else imp
+            final = w_sim * sim + w_imp * weight + w_rec * rec
+            # frequency breaks ties, never decides: every recall counts its own results, so an
+            # unlimited boost feeds itself and a memory seen 100 times wins any question
             if r.memory.access_count:
-                final += 0.05 * math.log1p(r.memory.access_count)
+                final += min(0.01, 0.005 * math.log1p(r.memory.access_count))
             comps = {"similarity": round(sim, 4), "importance": round(imp, 4), "recency": round(rec, 4)}
             if md.get("pinned"):                 # user-pinned → always float to the top
                 final += 1.0                     # base score is ~0..1, so +1 guarantees the top
