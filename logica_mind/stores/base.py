@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from typing import List, Optional, Sequence
 
@@ -27,6 +28,73 @@ def _tokset(text: str) -> set:
 def _tokens(text: str) -> List[str]:
     """Tokens WITH repetition (BM25 needs term frequencies, not just presence)."""
     return [t.lower() for t in _TOKEN_RE.findall(text)]
+
+
+# Words that say nothing about the subject, in the two languages the product speaks.
+_EMPTY = frozenset("""de da do das dos em no na nos nas um uma uns umas os as ao aos para pra por pelo pela com sem que
+e ou se me te lhe eu ele ela eles elas voce voces meu minha meus minhas seu sua seus suas isso isto esse essa este esta
+qual quais quem quando onde como porque foi era ser sao esta estao tem ter mais muito ja nao sim sobre entre ate
+the an of to in on at for from by with and or is are was were be been it its this that these those what which who when
+where how why do does did my your our their his her as not about""".split())
+
+
+def fold(text: str) -> str:
+    """Lowercase without accents, so that "locação" and "locacao" are the same word."""
+    return "".join(c for c in unicodedata.normalize("NFD", (text or "").lower()) if not unicodedata.combining(c))
+
+
+def _root(word: str) -> str:
+    """The beginning a word keeps through plural, gender and tense (brinquedo/brinquedos,
+    locação/locações, viagem/viagens). Always a prefix of the word, so an index finds it."""
+    if len(word) < 5 or word.isdigit():
+        return word
+    for ending in ("oes", "aes", "ao"):
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return word[: -len(ending)]
+    for ending, cut in (("ais", 2), ("eis", 2), ("ens", 2), ("al", 1), ("el", 1), ("em", 1)):
+        if word.endswith(ending):
+            return word[:-cut]
+    if word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    if len(word) > 5 and word[-1] == "r" and word[-2] in "aei":
+        word = word[:-1]
+    return word[:-1] if len(word) > 4 and word[-1] in "aeo" else word
+
+
+def subject_words(text: str) -> List[str]:
+    """The words of a text that carry its subject, by root, with repetition."""
+    return [_root(t) for t in _TOKEN_RE.findall(fold(text)) if t not in _EMPTY]
+
+
+def index_words(query: str, limit: int = 12) -> List[str]:
+    """What to look for in a word index, in the order it was asked. A query made only of
+    empty words still looks for them, as it always did."""
+    return list(dict.fromkeys(subject_words(query)))[:limit] or sorted(_tokset(fold(query)))[:limit]
+
+
+def word_match(query: str, docs: Sequence[str]) -> List[float]:
+    """How much of what the query asks each text really says, in [0, 1].
+
+    The share of the query's words found in the text, each one worth its rarity among the
+    candidates. Unlike a normalized BM25, the best of a bad batch does not become 1: a text
+    with one common word out of four stays low."""
+    n, wanted = len(docs), set(subject_words(query))
+    if not n or not wanted:
+        return [0.0] * n
+    have = [wanted & set(subject_words(d)) for d in docs]
+    worth = {w: math.log(1 + (n + 0.5) / (sum(w in h for h in have) + 0.5)) for w in wanted}
+    total = sum(worth.values())
+    return [sum(worth[w] for w in h) / total for h in have]
+
+
+# How far a full match of words carries a memory towards the top.
+WORD_WEIGHT = 0.6
+
+
+def blend(meaning: float, words: float) -> float:
+    """Meaning and words together. The words only raise, so an English model that does not
+    understand the sentence no longer buries the memory that says exactly what was asked."""
+    return meaning + (1.0 - meaning) * WORD_WEIGHT * words if words > 0 else meaning
 
 
 def bm25_scores(query: str, docs: Sequence[str], k1: float = 1.5, b: float = 0.75) -> List[float]:
@@ -169,10 +237,11 @@ def rank(
     # pendurava o recall em dezenas de segundos (o /api/recall travava >45s → cegava o resto). numpy
     # já vem via sentence-transformers; sem ele, cai no caminho antigo (paridade). Semântica idêntica.
     vec = _batch_cosine(query_embedding, mems, use_vec)
+    words = word_match(query_text, [m.content for m in mems]) if any(use_vec) else None
     scored = []
     for i, m in enumerate(mems):
         if use_vec[i]:
-            s = vec[i]
+            s = blend(vec[i], words[i])
         else:
             s = lex[i] if lex is not None else 0.0
         if s <= 0.0:

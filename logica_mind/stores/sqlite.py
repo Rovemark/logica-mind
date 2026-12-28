@@ -24,7 +24,7 @@ import threading
 from typing import List, Optional
 
 from ..types import Memory, MemoryLayer, SearchResult
-from .base import Store, rank, apply_filter, _tokset, NOT, not_filters
+from .base import Store, rank, apply_filter, _tokset, index_words, NOT, not_filters
 
 
 # ── Embedding storage: BLOB float32 (stdlib array.array) ──────────────────────
@@ -297,9 +297,9 @@ class SQLiteStore(Store):
                    "ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ?")
         # FTS: além da janela de recência, inclui os matches LEXICAIS do corpus INTEIRO (memória antiga
         # com keyword casada). O rank() semântico decide por cima; a FTS só BROADENS o pool de candidatos.
-        toks = list(_tokset(query_text))[:12] if query_text else []
+        toks = index_words(query_text) if query_text else []
         if self._fts and toks:
-            match = " OR ".join('"' + t + '"' for t in toks)   # OR de tokens quotados (FTS5 seguro)
+            match = " OR ".join('"' + t + '"' + ("" if len(t) < 4 else "*") for t in toks)   # quoted tokens, by beginning
             sql = (f"SELECT * FROM memories WHERE {where} AND (rowid IN ({recency}) "
                    "OR rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?))")
             params = wparams + wparams + [self.max_candidates, match, self._fts_limit]

@@ -40,7 +40,7 @@ import os
 from typing import List, Optional
 
 from ..types import Memory, MemoryLayer, SearchResult
-from .base import NOT, Store, rank, apply_filter, matches_filter, not_filters, _tokset
+from .base import NOT, Store, rank, apply_filter, matches_filter, not_filters, _tokset, index_words
 # codec único, compartilhado com o SQLiteStore. Duplicar o empacotamento seria
 # criar duas verdades sobre o formato do vetor.
 from .sqlite import _pack_embedding, _unpack_embedding
@@ -231,9 +231,9 @@ class PostgresStore(Store):
         partes.append(f"(SELECT id FROM {_TABELA} WHERE {where} AND vec IS NOT NULL "
                       "ORDER BY vec <=> %s::vector LIMIT %s)")
         params += wp + [vetor, self.k_vetorial]
-        toks = [t for t in list(_tokset(query_text))[:12]] if query_text else []
+        toks = index_words(query_text) if query_text else []
         if toks:
-            tsq = " | ".join(toks)
+            tsq = " | ".join(t if len(t) < 4 else f"{t}:*" for t in toks)
             partes.append(f"(SELECT id FROM {_TABELA} WHERE {where} AND busca @@ to_tsquery('simple', %s) "
                           "ORDER BY ts_rank_cd(busca, to_tsquery('simple', %s)) DESC LIMIT %s)")
             params += wp + [tsq, tsq, self.k_lexical]
@@ -348,9 +348,9 @@ class PostgresStore(Store):
         # A união é o ponto: o ranqueamento semântico decide por cima, a busca
         # textual só ALARGA o conjunto de candidatos, para que memória antiga com a
         # palavra exata volte a ser alcançável.
-        toks = [t for t in list(_tokset(query_text))[:12]] if query_text else []
+        toks = index_words(query_text) if query_text else []
         if toks:
-            tsq = " | ".join(toks)
+            tsq = " | ".join(t if len(t) < 4 else f"{t}:*" for t in toks)
             sql = (f"SELECT {cols} FROM {_TABELA} WHERE {where} AND (id IN ("
                    f"  SELECT id FROM {_TABELA} WHERE {where} "
                    "  ORDER BY created_at DESC, seq DESC NULLS LAST LIMIT %s"
@@ -387,20 +387,21 @@ class PostgresStore(Store):
     def _ranquear_com_sim(pares, query_text, limit, metadata_filter=None) -> List[SearchResult]:
         """Mesma semântica do rank() da base, com o cosseno já vindo pronto.
 
-        A regra que precisa ser idêntica: memória COM vetor pontua por cosseno,
+        A regra que precisa ser idêntica: memória COM vetor pontua por cosseno e palavras (blend),
         memória SEM vetor pontua por BM25 normalizado sobre o lote, e pontuação zero
         ou negativa não entra. Divergir daqui faria o Postgres ordenar diferente do
         SQLite por um motivo que ninguém acharia depois."""
-        from .base import bm25_scores
+        from .base import bm25_scores, blend, word_match
         pares = [(m, s) for m, s in pares if matches_filter(m, metadata_filter)]
         if not pares:
             return []
         mems = [m for m, _ in pares]
         sims = [s for _, s in pares]
         lex = bm25_scores(query_text, [m.content for m in mems]) if any(s is None for s in sims) else None
+        words = word_match(query_text, [m.content for m in mems]) if any(s is not None for s in sims) else None
         saida = []
         for i, m in enumerate(mems):
-            s = sims[i] if sims[i] is not None else (lex[i] if lex is not None else 0.0)
+            s = blend(max(0.0, float(sims[i])), words[i]) if sims[i] is not None else (lex[i] if lex is not None else 0.0)
             s = float(s)
             if s <= 0.0:
                 continue
