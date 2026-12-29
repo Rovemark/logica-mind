@@ -133,7 +133,7 @@ def present(memory):
                 body = "Registro de execução. Consulte o original para os detalhes técnicos."
         else:
             title = title or f"Resultado de {ns}"
-    elif kind in ("conversation", "turn", "chat", "cli_conversation_turn") or re.match(r"cli:.*auto-capture$", md.get("source", "")) or md.get("source") == "cli-conversation" or isinstance(data, dict) and data.get("kind") == "cli_conversation_turn":
+    elif kind in ("conversation", "turn", "chat", "cli_conversation_turn") or re.match(r"cli:.*auto-capture$", _text(md.get("source"))) or md.get("source") == "cli-conversation" or isinstance(data, dict) and data.get("kind") == "cli_conversation_turn":
         collection = "conversations"
         title = "Conversa com " + ns
         if isinstance(data, dict) and isinstance(data.get("messages"), list):
