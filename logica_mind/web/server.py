@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from . import audience as _audience_gate
-from ..stores.audience import AUTHOR_MARK, COMPANY_MARK, IdInUse, OutsideAudience
+from ..stores.audience import AUTHOR_MARK, COMPANY_MARK, IdInUse, OutsideAudience, SharedDrawer
 from ..types import MemoryLayer, SearchResult
 from ..stores.base import _tokset
 
@@ -948,9 +948,12 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                     return True
                 try:
                     if body is not None:
-                        _audience_gate.check_write(audience, body)
+                        body = _audience_gate.sign_write(audience, body)
                     # Re-enter the base factory for the same reason as the personal view below.
                     delegate = _scoped_handler_factory(raw_mind, allow_writes, token, _audience=audience)
+                except SharedDrawer:
+                    self._json(_audience_gate.SHARED, 403)
+                    return True
                 except OutsideAudience:
                     self._json(_audience_gate.FOREIGN, 403)
                     return True
@@ -1411,6 +1414,8 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                 # The same answer as for a key of theirs: it does not say whose the other row is.
                 self._json({"ok": False, "code": "MEMORY_IDEMPOTENCY_CONFLICT",
                             "error": "idempotency key already used with different content"}, 409)
+            except SharedDrawer:
+                self._json(_audience_gate.SHARED, 403)
             except OutsideAudience:
                 self._json(_audience_gate.FOREIGN, 403)
             except Exception as e:

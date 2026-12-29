@@ -19,7 +19,7 @@ import re
 import time
 import zlib
 
-from ..stores.audience import PROJECT_KEYS, Audience, OutsideAudience
+from ..stores.audience import AUTHOR_MARK, PROJECT_KEYS, Audience, OutsideAudience, SharedDrawer, is_everybodys_drawer
 
 VERSION = "lma-v1"
 HEADER = "X-LogicaOS-Mind-Audience"
@@ -29,6 +29,7 @@ _MAX_CLAIM = 60_000          # http.server refuses a header line above 65536 byt
 _MAX_INFLATED = 2_000_000
 _MAX_PROJECTS = 20_000
 _B64 = re.compile(r"^[A-Za-z0-9_-]+$")
+_BORN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")   # UTC, no zone: every form of `created_at` compares with it
 
 # Only what was proved to read through the audience view, tested one by one in
 # tests/test_audience_http.py. An endpoint created tomorrow starts closed.
@@ -45,6 +46,8 @@ INVALID = {"ok": False, "code": "MIND_AUDIENCE_INVALID",
            "error": "O Mind não conseguiu confirmar o que você pode ver. Tente de novo."}
 FOREIGN = {"ok": False, "code": "MIND_AUDIENCE_PROJECT",
            "error": "Você não participa deste projeto, então não pode gravar memória nele."}
+SHARED = {"ok": False, "code": "MIND_ADMIN_REQUIRED",
+          "error": "Esta parte da memória vale para todos os agentes: só administradores podem gravar nela."}
 
 
 def _sign(secret: str, text: str) -> str:
@@ -81,25 +84,31 @@ def open_claim(claim: str, secret: str, method: str, target: str, body: bytes = 
         return None
     if not isinstance(data, dict):
         return None
-    issued, projects = data.get("issuedAt"), data.get("projects")
+    issued, projects, since = data.get("issuedAt"), data.get("projects"), data.get("since", {})
     now = time.time() * 1000 if now_ms is None else now_ms
     if (not isinstance(issued, int) or isinstance(issued, bool) or not 0 <= now - issued <= LIFETIME_MS
             or not _text(data.get("actorId"), 160) or not _text(data.get("ownerId"), 160)
             or data["actorId"].startswith(("system:", "sistema:"))
             or data.get("method") != method or data.get("target") != target
             or not isinstance(projects, list) or len(projects) > _MAX_PROJECTS
-            or not all(_text(project, 400) for project in projects)):
+            or not all(_text(project, 400) for project in projects)
+            or not isinstance(since, dict) or not set(since) <= set(projects)
+            or not all(isinstance(born, str) and _BORN.fullmatch(born) for born in since.values())):
         return None
     if method == "POST" and data.get("bodyHash") != hashlib.sha256(body or b"").hexdigest():
         return None
-    return Audience(owner=data["ownerId"], actor=data["actorId"], projects=tuple(projects))
+    return Audience(owner=data["ownerId"], actor=data["actorId"], projects=tuple(projects), since=tuple(since.items()))
 
 
-def check_write(audience: Audience, body: dict) -> None:
-    """A project named in the request has to be one of theirs, before anything is computed."""
+def sign_write(audience: Audience, body: dict) -> dict:
+    """The request as it will be saved: in a place that is theirs, and written by them. Said before
+    anything is computed, because the author is also part of what tells one retry from another."""
+    if is_everybodys_drawer(body.get("namespace")):
+        raise SharedDrawer("this drawer is read by every agent")
     metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
     for source in (body, metadata):
         for key in PROJECT_KEYS:
             value = source.get(key)
             if value not in (None, "") and value not in audience.projects:
                 raise OutsideAudience("this project is not one of yours")
+    return {**body, "metadata": {**metadata, AUTHOR_MARK: audience.actor}}

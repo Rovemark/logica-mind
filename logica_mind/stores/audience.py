@@ -25,6 +25,10 @@ from .privacy import PRIVATE_PREFIX, personal_primary
 PROJECT_KEYS = ("project", "projectId", "project_id")
 COMPANY_MARK = "companyKnowledge"   # recorded on purpose for everybody, stamped by the gateway
 AUTHOR_MARK = "recordedBy"          # who wrote it, resolved by the server and never by the browser
+# Drawers every agent reads: the lessons of the company (synapses/company-lessons.js), the signals of
+# the machine (synapses/memory-telemetry.js) and the internal ones ("__world__").
+_EVERYBODYS_DRAWERS = ("empresa", "organismo")
+_NOBODY = "\0"                      # no id of a person has this character
 
 # The machine talking about itself: nobody's knowledge, not even inside a project.
 _SIGNAL_TYPES = ("self_model", "self-model", "telemetry", "heartbeat")
@@ -40,27 +44,43 @@ class OutsideAudience(ValueError):
     """A write that would reach a row, or a project, the person does not see."""
 
 
+class SharedDrawer(OutsideAudience):
+    """A write in a drawer that teaches every agent, by somebody who does not administer."""
+
+
 class IdInUse(OutsideAudience):
     """The id already has a row, visible to them or not."""
 
 
 @dataclass(frozen=True)
 class Audience:
-    """Who is reading, as resolved by the server. `projects` holds every accepted spelling."""
+    """Who is reading, as resolved by the server. `projects` holds every accepted spelling. `since`
+    says when a project was born, for the spellings of one created with nothing in it: an older row
+    with that name was written for another project, that had the name before."""
     owner: str
     actor: str
     projects: Tuple[str, ...] = ()
+    since: Tuple[Tuple[str, str], ...] = ()
 
     def permits(self, memory: Memory) -> bool:
         return _holds(_rule(self), memory)
 
 
 # ── the rule ─────────────────────────────────────────────────────────────────
+def _births(since):
+    names = {}
+    for name, born in since:
+        names.setdefault(born, []).append(name)
+    return sorted((born, tuple(group)) for born, group in names.items())
+
+
 def _rule(audience):
     projects = audience.projects
     no_project = ("and", *[("empty", key) for key in PROJECT_KEYS])
     theirs = ("and", ("or", *[("text", key, projects) for key in PROJECT_KEYS]),
-              *[("or", ("empty", key), ("text", key, projects)) for key in PROJECT_KEYS])
+              *[("or", ("empty", key), ("text", key, projects)) for key in PROJECT_KEYS],
+              *[("not", ("and", ("before", born), ("or", *[("text", key, names) for key in PROJECT_KEYS])))
+                for born, names in _births(audience.since)])
     author = ("or", ("text", AUTHOR_MARK, (audience.actor,)),
               ("and", ("empty", AUTHOR_MARK), ("text", "actorId", (audience.actor,))))
     plain = ("and",
@@ -114,6 +134,8 @@ def _holds(node, memory) -> bool:
         return all(value is None or key in args[0] for key, value in md.items())
     if kind == "untagged":
         return not memory.tags
+    if kind == "before":    # a row without a date is older than everything
+        return (memory.created_at or "") < args[0]
     if kind == "column":
         return _column(memory, args[0]) in args[1]
     if kind == "starts":
@@ -164,6 +186,8 @@ def audience_sql(audience: Audience, pg: bool = False):
         if kind == "untagged":
             return ("(COALESCE(tags,'[]'::jsonb) IN ('[]'::jsonb,'null'::jsonb))" if pg else
                     "(COALESCE(tags,'') IN ('','[]','null'))")
+        if kind == "before":    # compared as Python does, whatever language the database speaks
+            return f"(COALESCE(created_at,''){' COLLATE ' + chr(34) + 'C' + chr(34) if pg else ''} < {bind(args[0])})"
         if kind == "column":
             return f"({args[0]} {bind_list(args[1])})"
         if kind == "starts":
@@ -180,6 +204,26 @@ def audience_sql(audience: Audience, pg: bool = False):
     if pg:
         return f"CASE WHEN jsonb_typeof(COALESCE(metadata,'{{}}'::jsonb))='object' THEN {condition} ELSE FALSE END", params
     return f"CASE WHEN json_type({md})='object' THEN {condition} ELSE 0 END", params
+
+
+def reader_of(memory: Memory) -> Optional[Audience]:
+    """The person with the least access among those who will read this row, or None when only the
+    administrators will. What such a person cannot see does not make the row redundant."""
+    md = memory.metadata or {}
+    if not md.get("ownerId"):
+        return None     # a Mind outside the LogicaOS has no audiences
+    projects = tuple({md[key]: None for key in PROJECT_KEYS if isinstance(md.get(key), str) and md[key]})
+    for actor in (_NOBODY, md.get(AUTHOR_MARK) or md.get("actorId")):
+        if isinstance(actor, str):
+            audience = Audience(md["ownerId"], actor, projects)
+            if audience.permits(memory):
+                return audience
+    return None
+
+
+def is_everybodys_drawer(namespace) -> bool:
+    name = str(namespace or "").strip().lower()
+    return name in _EVERYBODYS_DRAWERS or name.startswith("__")
 
 
 # ── the views ────────────────────────────────────────────────────────────────
@@ -367,6 +411,8 @@ class AudienceStore(Store):
         would replace the row behind it, including one this person cannot see."""
         audience = self._audience
         for memory in memories:
+            if is_everybodys_drawer(memory.namespace):
+                raise SharedDrawer("this drawer is read by every agent")
             md = dict(memory.metadata or {})
             if md.get("ownerId") not in (None, "", audience.owner) or md.get("memoryScope") not in (None, "", "shared"):
                 raise OutsideAudience("this memory belongs to another scope")
