@@ -930,7 +930,7 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
         def _audience_handler(self, method, path, body=None):
             """A request with an audience is answered by the same routes over a view of the store
             that only has the rows of that person. True when the request was answered here."""
-            claim = self.headers.get(_audience_gate.HEADER)
+            claim = (getattr(self, "headers", None) or {}).get(_audience_gate.HEADER)
             if _audience or claim is None:
                 return False
             audience = _audience_gate.open_claim(
