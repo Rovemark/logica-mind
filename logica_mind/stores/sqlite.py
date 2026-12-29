@@ -744,8 +744,11 @@ class SQLiteStore(Store):
                 params.append(value)
         sql += " ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ? OFFSET ?"
         params += [limit, offset]
-        cur = self._conn.execute(sql, params)
-        return [self._row_to_memory(r, with_embeddings) for r in cur.fetchall()]
+        # The read connection, as all(): neither waits for the dream nor shares a statement with
+        # another thread, which would answer one person with the parameters of somebody else.
+        with self._rlock:
+            rows = self._rconn.execute(sql, params).fetchall()
+        return [self._row_to_memory(r, with_embeddings) for r in rows]
 
     @_locked
     def library(self, **options):
@@ -841,7 +844,9 @@ class SQLiteStore(Store):
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params += [int(limit), int(offset)]
-        return [self._row_to_memory(r) for r in self._conn.execute(sql, params).fetchall()]
+        with self._rlock:   # same reason as filter_memories
+            rows = self._rconn.execute(sql, params).fetchall()
+        return [self._row_to_memory(r) for r in rows]
 
     def close(self) -> None:
         # A file-backed store owns TWO handles. Leaving the read connection open
