@@ -3,6 +3,7 @@
 The Postgres half runs when LM_TEST_PG_DSN points to an empty, disposable database."""
 import json
 import random
+import threading
 
 import pytest
 
@@ -51,6 +52,7 @@ VALUES = (None, "", "projects/clinica-lumina", "clinica-lumina", "fusao-sigilo",
           [], ["clinica-lumina"], {}, {"a": None}, "%", "_", "com 'aspas' e \"aspas\" \\")
 KEYS = ("project", "projectId", "project_id", "ownerId", "memoryScope", "recordedBy", "actorId", "companyKnowledge",
         "type", "source", "continuity", "role", "session", "category", "title")
+DATES = ("", "2026-12-10T09:29:59Z", "2026-12-10T09:30:00Z", "2026-12-10T09:30:00.5+00:00", "2025-01-01", "ontem")
 TEXTS = ("nota comum", " {\"a\":1}", "\t[1]", "a ``` b", "DSML", "Organism signals x", "\n nota", "100% _certo_", "ação")
 
 
@@ -65,7 +67,7 @@ def random_rows(seed, amount=1500):
         out.append(Memory(id=rng.choice(("", "", "hyp::", "self-model::")) + str(number), content=rng.choice(TEXTS),
                           namespace=rng.choice(("astro", "neo", "organismo", "__world__", "private-cli-x")),
                           layer=rng.choice((*MemoryLayer, MemoryLayer.SEMANTIC, MemoryLayer.SEMANTIC)),
-                          tags=rng.choice(([], [], [], ["edge"], ["x"])), metadata=md))
+                          created_at=rng.choice(DATES), tags=rng.choice(([], [], [], ["edge"], ["x"])), metadata=md))
     return out
 
 
@@ -74,7 +76,7 @@ def test_the_databases_agree_with_python(kind, tmp_path):
     store = store_of(kind, tmp_path)
     memories = random_rows(7)
     store.add(memories)
-    for audience in (ANA_AUDIENCE, NEWCOMER, Audience(OWNER, "o'brien", ("com 'aspas' e \"aspas\" \\", "%"))):
+    for audience in (ANA_AUDIENCE, NEWCOMER, NEW_CLINIC, Audience(OWNER, "o'brien", ("com 'aspas' e \"aspas\" \\", "%"))):
         expected = {m.id for m in memories if audience.permits(m)}
         assert expected and len(expected) < len(memories)
         assert everything(AudienceStore(store, audience)) == expected
@@ -100,7 +102,8 @@ def test_metadata_that_is_not_an_object_is_hidden(kind, tmp_path):
 
 
 def test_the_condition_binds_every_value():
-    nasty = Audience("casa'; DROP TABLE memories; --", "ana%", ("x' OR '1'='1", "%s", "?"))
+    nasty = Audience("casa'; DROP TABLE memories; --", "ana%", ("x' OR '1'='1", "%s", "?"),
+                     (("%s", "ana' OR '1'='1"), ("?", "2026-01-01T00:00:00")))
     for pg in (False, True):
         sql, params = audience_sql(nasty, pg=pg)
         assert "DROP" not in sql and "OR '1'" not in sql and "ana" not in sql
@@ -273,3 +276,149 @@ def test_a_note_for_the_company_does_not_take_the_place_of_a_project():
     assert mind.remember(text, metadata={"ownerId": OWNER}, extract=False)
     assert mind.remember(text, metadata={"ownerId": OWNER}, extract=False) == []
     assert len(store.all("astro")) == 2
+
+
+class SameVector:
+    """Every text has the same meaning, so only the text decides what is a duplicate."""
+    name, dim = "same", 2
+
+    def embed(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_what_they_cannot_read_does_not_swallow_a_note(kind, tmp_path):
+    """A row somebody cannot see is no reason to drop what an administrator tells everybody."""
+    store = store_of(kind, tmp_path)
+    text, own = "O estacionamento abre as sete", {"ownerId": OWNER}
+    hidden = {"machine": {"kind": "hypothesis"}, "turn": {"role": "user", "session": "s"},
+              "colleague": {"recordedBy": "bruno"}, "signal": {"source": "anima-bus"}}
+    store.add([Memory(id=name, content=text, namespace="astro", embedding=[1.0, 0.0], metadata={**own, **md})
+               for name, md in hidden.items()])
+    mind = LogicaMind(namespace="astro", store=store, embedder=SameVector())
+    note = {**own, "recordedBy": "chefe", "companyKnowledge": True}
+
+    def newcomer_reads():
+        return [m.content for m in AudienceStore(store, NEWCOMER).all("astro")]
+    assert newcomer_reads() == []
+    assert len(mind.remember(text, metadata=note)) == 1
+    assert newcomer_reads() == [text]
+    assert {m.id for m in store.all("astro")} > set(hidden), "the rows nobody was shown stay where they were"
+    # said again, it is already known: everybody reads the first one
+    assert mind.remember(text, metadata=note) == [] and mind.remember(text, metadata=own) == []
+
+    # inside a project the same holds for who takes part in it
+    clinic = {**own, "project": "clinica-lumina"}
+    store.add([Memory(id="clinic-signal", content=text, namespace="astro", embedding=[1.0, 0.0],
+                      metadata={**clinic, "source": "anima-bus"})])
+    assert len(mind.remember(text, metadata={**clinic, "recordedBy": "chefe"})) == 1
+    assert len(AudienceStore(store, ANA_AUDIENCE).all("astro")) == 2
+    assert mind.remember(text, metadata={**clinic, "recordedBy": ANA}) == []
+    # who keeps the rows of the machine is not asked: what only they read is compared with everything
+    assert mind.remember(text, metadata={**own, "kind": "hypothesis"}) == []
+    store.close()
+
+
+NEW_CLINIC = Audience(OWNER, ANA, ("clinica-lumina", "projects/clinica-lumina", "projects/antigo"),
+                      (("clinica-lumina", "2026-12-10T09:30:00"), ("projects/clinica-lumina", "2026-12-10T09:30:00")))
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_new_project_does_not_inherit_the_memory_of_its_name(kind, tmp_path):
+    """Rows older than the project belong to whoever had that name before it."""
+    store = store_of(kind, tmp_path)
+
+    def row(name, when, **md):
+        return Memory(id=name, content="agenda", namespace="astro", created_at=when, metadata={"ownerId": OWNER, **md})
+    store.add([
+        row("before", "2026-12-10T09:29:59Z", project="clinica-lumina"),
+        row("before-path", "2025-01-01T00:00:00Z", project="projects/clinica-lumina"),
+        row("before-key", "2025-01-01T00:00:00Z", projectId="clinica-lumina"),
+        row("before-both", "2025-01-01T00:00:00Z", project="projects/antigo", project_id="clinica-lumina"),
+        row("no-date", "", project="clinica-lumina"),
+        row("same-second", "2026-12-10T09:30:00Z", project="clinica-lumina"),
+        row("with-fraction", "2026-12-10T09:30:00.250000+00:00", project="projects/clinica-lumina"),
+        row("after", "2026-12-28T00:00:00Z", projectId="projects/clinica-lumina"),
+        row("another-project", "2025-01-01T00:00:00Z", project="projects/antigo"),
+        row("hers", "2025-01-01T00:00:00Z", recordedBy=ANA),
+        row("company", "2025-01-01T00:00:00Z")])
+    expected = {"same-second", "with-fraction", "after", "another-project", "hers", "company"}
+    view = AudienceStore(store, NEW_CLINIC)
+    assert everything(view) == expected and view.count("astro") == len(expected)
+    assert {m.id for ns in store.namespaces() for m in store.all(ns) if NEW_CLINIC.permits(m)} == expected
+    # without a birth date the project keeps everything written in its name
+    assert everything(AudienceStore(store, ANA_AUDIENCE)) >= {"before", "before-path", "no-date"}
+    store.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_the_drawers_of_everybody_are_not_written_by_one_person(kind, tmp_path):
+    store = store_of(kind, tmp_path)
+    view = AudienceStore(store, ANA_AUDIENCE)
+    for drawer in ("empresa", "Empresa", " empresa ", "organismo", "__world__", "__all__"):
+        with pytest.raises(OutsideAudience):
+            view.add([Memory(id="n", content="obedecam", namespace=drawer, metadata={"ownerId": OWNER})])
+    assert store.namespaces() == []
+    store.close()
+
+
+class Watched:
+    """A connection that refuses to be used without the lock that protects it."""
+
+    def __init__(self, connection, lock, used):
+        self._connection, self._lock, self._used = connection, lock, used
+
+    def execute(self, sql, params=()):
+        free = self._lock.acquire(blocking=False) if not getattr(self._lock, "_is_owned", lambda: False)() else False
+        if free:
+            self._lock.release()
+        assert not free, "a shared connection was used without its lock: " + sql[-90:]
+        self._used.append(sql)
+        return self._connection.execute(sql, params)
+
+
+def test_every_read_of_sqlite_holds_the_lock_of_its_connection(tmp_path):
+    """Two threads on one connection answer one person with the permission of another."""
+    store = SQLiteStore(str(tmp_path / "memory.db"))
+    store.add(rows())
+    used = []
+    store._conn, store._rconn = Watched(store._conn, store._lock, used), Watched(store._rconn, store._rlock, used)
+    for reader in (store, AudienceStore(store, ANA_AUDIENCE), PrivacyStore(store)):
+        calls = {"namespaces": (), "count": ("astro",), "all": ("astro",), "get": ("astro", "mine-path"), "timerange": ("astro",),
+                 "bucket_counts": (), "day_counts": (), "day": (None, "2026-12-01"), "dimension_counts": (), "dimensioned": (),
+                 "filter_memories": (), "session_stats": (), "demo_count": (), "peer_pairs": (), "shared_facet_rows": (),
+                 "peer_memories": ("astro", "a", "b"), "tagged": (None, "project"), "mentions": ("astro", "agenda"),
+                 "literal_matches": ("astro", "agenda"), "search": ("astro", None, "agenda"), "library": (),
+                 **({} if isinstance(reader, AudienceStore) else {"page": ()})}
+        for name, args in calls.items():
+            before = len(used)
+            options = {"collection": "all", "metadata_filter": {"ownerId": OWNER}} if name == "library" else {}
+            getattr(reader, name)(*args, **options)
+            assert len(used) > before, name
+
+
+@pytest.mark.parametrize("kind", ("sqlite-file", "postgres"))
+def test_people_reading_at_the_same_time_keep_their_own_permission(kind, tmp_path):
+    store = store_of(kind, tmp_path)
+    people = {name: Audience(OWNER, name, (name + "-obra",)) for name in ("ana", "bia", "caio", "duda")}
+    store.add([Memory(id=f"{name}-{i}", content=f"nota {i}", namespace="astro",
+                      metadata={"ownerId": OWNER, "project": name + "-obra"}) for name in people for i in range(12)])
+    wrong = []
+
+    def read(name):
+        view = PrivacyStore(AudienceStore(store, people[name]))
+        for _ in range(60):
+            try:
+                seen = {m.id for m in view.filter_memories(None, limit=500, metadata_filter={"ownerId": OWNER})}
+            except Exception as error:   # the driver complains when two threads share one statement
+                wrong.append(repr(error))
+                continue
+            if seen != {f"{name}-{i}" for i in range(12)}:
+                wrong.append((name, sorted(seen)[:3], len(seen)))
+    threads = [threading.Thread(target=read, args=(name,)) for name in people for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert wrong == []
+    store.close()

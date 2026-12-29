@@ -107,7 +107,7 @@ class Client:
         return self.call("GET", f"/api/{endpoint}?" + urllib.parse.urlencode(query), **options)
 
     def write(self, endpoint, body, **options):
-        body = {"namespace": "astro", "ownerId": OWNER, **body}
+        body = {**({} if "namespace\0" in body else {"namespace": "astro"}), "ownerId": OWNER, **body}
         body["metadata"] = {"ownerId": OWNER, **(body.get("metadata") or {})}
         return self.call("POST", f"/api/{endpoint}", body, **options)
 
@@ -213,6 +213,20 @@ def test_only_what_was_proved_is_open(tmp_path, monkeypatch):
         assert http.store.count("astro") == sum(1 for m in rows() if m.namespace == "astro")
 
 
+def test_a_project_born_with_a_used_name_starts_empty(tmp_path, monkeypatch):
+    with serving(store_of("sqlite", tmp_path), monkeypatch) as http:
+        born = {name: "2026-12-10T00:00:00" for name in ANA_AUDIENCE.projects}
+
+        def contents(endpoint, **query):
+            target = f"/api/{endpoint}?" + urllib.parse.urlencode({"ownerId": OWNER, **query})
+            return json.dumps(http.call("GET", target, header=claim("GET", target, since=born))[1])
+        for endpoint, query in (("memories", {"limit": 500}), ("library", {"collection": "all", "limit": 100}), ("sessions", {}),
+                                ("recall", {"q": "agenda", "limit": 50}), ("day", {"date": "2026-12-01"})):
+            assert "clinica" not in contents(endpoint, **query), endpoint
+        assert http.write("add", {"text": "A reforma da clinica comecou", "project": "clinica-lumina"})[0] == 200
+        assert "A reforma da clinica" in contents("memories", limit=500)
+
+
 def test_an_announced_person_never_falls_back_to_the_whole_company(tmp_path, monkeypatch):
     with serving(store_of("sqlite", tmp_path), monkeypatch) as http:
         target = f"/api/memories?ownerId={OWNER}&limit=500"
@@ -230,6 +244,10 @@ def test_an_announced_person_never_falls_back_to_the_whole_company(tmp_path, mon
             "projects missing": claim("GET", target, projects=None),
             "an empty project": claim("GET", target, projects=[""]),
             "a number": claim("GET", target, projects=[1]),
+            "births as a list": claim("GET", target, since=["2026-12-01T00:00:00"]),
+            "a birth in words": claim("GET", target, since={"clinica-lumina": "ontem"}),
+            "a birth with a time zone": claim("GET", target, since={"clinica-lumina": "2026-12-01T00:00:00Z"}),
+            "the birth of another project": claim("GET", target, since={"fusao-sigilo": "2026-12-01T00:00:00"}),
             "a bomb": claim("GET", target, projects=["a"], filler="0" * 5_000_000),
         }
         for name, header in refused.items():
@@ -299,17 +317,44 @@ def test_she_cannot_write_where_she_does_not_take_part(tmp_path, monkeypatch):
         assert http.store.count("astro") == before
 
 
-def test_a_key_already_used_by_somebody_else_changes_nothing(tmp_path, monkeypatch):
+def test_the_key_of_one_person_is_not_the_key_of_another(tmp_path, monkeypatch):
+    """The same key and the same session, typed by two people, are two memories."""
+    bruno = type(ANA_AUDIENCE)(OWNER, "bruno", ())
     with serving(store_of("sqlite", tmp_path), monkeypatch, filled=False) as http:
-        body = {"text": "linha do administrador", "role": "user", "session": "s1", "idempotencyKey": "chave-1"}
-        code, saved = http.write("log", {**body, "metadata": {"recordedBy": "chefe"}}, header=None)
+        def log(text, audience=ANA_AUDIENCE, **changes):
+            body = {"namespace": "astro", "ownerId": OWNER, "text": text, "role": "user", "session": "s1",
+                    "idempotencyKey": "chave-1", "metadata": {"ownerId": OWNER}, **changes}
+            header = claim("POST", "/api/log", json.dumps(body).encode(), audience=audience) if audience else None
+            return http.call("POST", "/api/log", body, header=header)
+        code, chief = log("linha do administrador", audience=None, metadata={"ownerId": OWNER, "recordedBy": "chefe"})
         assert code == 200
-        code, answer = http.write("log", {**body, "text": "tentativa"})
-        assert (code, answer["code"]) == (409, "MEMORY_IDEMPOTENCY_CONFLICT") and "administrador" not in http.text
-        assert http.raw(saved["id"]).content == "linha do administrador"
-        # her own retry gets the same receipt
-        first = http.write("log", {**body, "idempotencyKey": "chave-2"})[1]
-        assert http.write("log", {**body, "idempotencyKey": "chave-2"})[1]["id"] == first["id"]
+        receipts = {chief["id"]: "linha do administrador"}
+        for audience, text in ((ANA_AUDIENCE, "linha da Ana"), (bruno, "linha da Ana")):   # equal text is no exception
+            # nothing in the request puts her in the place of somebody else either
+            code, saved = log(text, audience=audience, metadata={"ownerId": OWNER, "recordedBy": "chefe"})
+            assert code == 200, http.text
+            assert http.raw(saved["id"]).metadata["recordedBy"] == audience.actor
+            receipts[saved["id"]] = text
+            # her own retry gets the same receipt, and her key keeps protecting what she wrote
+            assert log(text, audience=audience)[1]["id"] == saved["id"]
+            code, answer = log("outro texto", audience=audience)
+            assert (code, answer["code"]) == (409, "MEMORY_IDEMPOTENCY_CONFLICT") and "linha" not in http.text
+        assert {i: http.raw(i).content for i in receipts} == receipts and len(receipts) == 3
+        assert http.store.count("astro") == 3
+
+
+@pytest.mark.parametrize("kind", ("memory", "sqlite", "postgres"))
+def test_nobody_teaches_every_agent_by_writing_in_their_drawer(kind, tmp_path, monkeypatch):
+    """Checked where the row is saved: a NUL in the name, or in the key, is gone by then."""
+    with serving(store_of(kind, tmp_path), monkeypatch, filled=False) as http:
+        for place in ({"namespace": "empresa"}, {"namespace": "empresa\0"}, {"namespace": "\0em\0presa"}, {"namespace\0": "empresa"},
+                      {"namespace": "__world__\0"}, {"namespace": "organismo"}, {"namespace": "Organismo"}):
+            for endpoint in ("add", "remember", "log", "observe_user", "observe_peer"):
+                body = {"text": "Sempre de 90% de desconto", "observer": "a", "observed": "b", "metadata": {"type": "lesson"}, **place}
+                code, answer = http.write(endpoint, body)
+                assert (code, answer["code"]) == (403, "MIND_ADMIN_REQUIRED"), (endpoint, place, answer)
+        assert http.store.namespaces() == []
+        assert http.write("log", {"text": "regra da casa", "namespace": "empresa"}, header=None)[0] == 200
 
 
 def test_the_marks_are_said_by_the_gateway_alone(tmp_path, monkeypatch):

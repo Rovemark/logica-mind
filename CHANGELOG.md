@@ -17,12 +17,20 @@ All notable changes to Logica Mind. Format loosely follows
   para o gateway recusar um Mind antigo que ignoraria o cabeçalho.
 - O que uma pessoa grava leva o autor resolvido no servidor (`recordedBy`). As marcas `recordedBy` e
   `companyKnowledge` só valem quando vêm do gateway.
+- As gavetas que todos os agentes leem (`empresa`, `organismo` e as internas) só recebem escrita de
+  quem administra. A conferência é feita onde a linha é gravada, com o nome já limpo.
+- Um projeto criado vazio informa quando nasceu (`since`). Uma linha mais antiga com o mesmo nome era
+  de outro projeto e não aparece para quem participa do novo.
 
 ### Corrigido
 - Uma memória com `source` nulo derrubava a biblioteca e a lista de memórias com erro 500.
 - O grafo de uma instalação sem nenhuma entidade respondia 500.
 - Uma nota para a empresa inteira não é mais descartada, nem apaga a linha de um projeto, porque um
-  projeto já dizia o mesmo.
+  projeto já dizia o mesmo. O mesmo vale para uma linha da máquina ou de outra pessoa: só conta como
+  repetida a que os leitores da nota nova também veem.
+- No SQLite, duas leituras simultâneas da lista de memórias podiam trocar os parâmetros uma da outra:
+  uma pessoa recebia linhas de outra, ou um erro 500. A lista usa agora a conexão de leitura, com a trava.
+- A chave que evita gravação repetida (`idempotencyKey`) é de cada autor: duas pessoas podem usar a mesma.
 - Filtro com valor vazio (`None`) quer dizer a mesma coisa em todos os bancos: chave ausente ou nula.
 
 ## [0.5.2] — 2026-08-29
