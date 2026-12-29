@@ -266,7 +266,7 @@ class LogicaMind:
         return vecs
 
     def _find_duplicate(self, content: str, embedding, layer: MemoryLayer,
-                        scope_filter: Optional[Dict[str, Any]] = None) -> Optional[Memory]:
+                        scope_filter: Optional[Dict[str, Any]] = None, reader=None) -> Optional[Memory]:
         # Dedup must mean TRUE semantic identity (cosine ≥ threshold), verified against
         # the candidate's OWN vector — never a raw store-reported score. When the recall
         # pool includes a LEXICAL backend (Obsidian BM25), its scores are normalized so
@@ -279,9 +279,12 @@ class LogicaMind:
             return None
         from ._vector import cosine
         from .stores.base import same_fact
-        hits = self.store.search(self.namespace, embedding, content, [layer], 10, scope_filter or None)
+        # A row the reader cannot see is skipped below, so look further: many of them may say the same.
+        hits = self.store.search(self.namespace, embedding, content, [layer], 50 if reader else 10, scope_filter or None)
         best_mem, best_sim = None, 0.0
         for h in hits:
+            if reader and not reader.permits(h.memory):
+                continue
             emb = getattr(h.memory, "embedding", None)
             if emb and len(emb) == len(embedding):
                 sim = cosine(embedding, emb)
@@ -328,10 +331,15 @@ class LogicaMind:
         if session:
             dedup_scope["session"] = session
         dedup_scope = dedup_scope or None
+        # And no row makes it redundant, nor is replaced by it, that its own readers cannot see: the
+        # note would vanish for them while who wrote it hears that it was already known.
+        from .stores.audience import reader_of
+        reader = reader_of(Memory(content=text, namespace=self.namespace, layer=layer, tags=tags or [], metadata=base_meta))
 
         if extract:
             existing = [r.memory for r in self.store.search(
-                self.namespace, self._embed_query(text), text, [layer], 12, dedup_scope or None)]
+                self.namespace, self._embed_query(text), text, [layer], 12, dedup_scope or None)
+                if not reader or reader.permits(r.memory)]
             facts = self.extractor.extract(text, existing)
         else:
             from .extract.base import Fact
@@ -370,11 +378,11 @@ class LogicaMind:
                 self.store.delete(self.namespace, fact.target_id)
                 supersedes = fact.target_id
                 # even on update, don't create a near-duplicate of a DIFFERENT memory
-                dup = self._find_duplicate(fact.content, emb, layer, dedup_scope)
+                dup = self._find_duplicate(fact.content, emb, layer, dedup_scope, reader)
                 if dup is not None and dup.id != fact.target_id:
                     continue
             else:
-                dup = self._find_duplicate(fact.content, emb, layer, dedup_scope)
+                dup = self._find_duplicate(fact.content, emb, layer, dedup_scope, reader)
                 if dup is not None:
                     continue  # already known
 
@@ -440,6 +448,9 @@ class LogicaMind:
             if not key or len(key) > 300 or any(ord(ch) < 32 for ch in key):
                 raise InvalidLogIdempotencyKey("invalid log idempotency key")
             partition = {k: meta.get(k) for k in ("ownerId", "actorId", "project", "memoryScope", "session")}
+            # A key belongs to who chose it. Rows with no author said by the server keep the id they have.
+            if meta.get("recordedBy"):
+                partition["recordedBy"] = meta["recordedBy"]
             memory_id = hashlib.sha256(json.dumps([self.namespace, partition, key], sort_keys=True).encode()).hexdigest()
             lock = _LOG_LOCKS[int(memory_id[:8], 16) % len(_LOG_LOCKS)]
         else:
