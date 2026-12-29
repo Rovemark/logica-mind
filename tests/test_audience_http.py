@@ -22,7 +22,7 @@ from logica_mind.types import Memory
 from logica_mind.web import audience as gate
 from logica_mind.web.server import make_handler
 
-from audience_corpus import ANA, ANA_AUDIENCE, OWNER, corpus, rows, visible_ids
+from audience_corpus import ANA, ANA_AUDIENCE, OWNER, corpus, disposable_postgres, rows, visible_ids
 
 TOKEN = "fixture-token"
 HERS = visible_ids()
@@ -136,12 +136,7 @@ def store_of(kind, tmp_path):
         return InMemoryStore()
     if kind == "sqlite":
         return SQLiteStore(str(tmp_path / "memory.db"))
-    if not os.environ.get("LM_TEST_PG_DSN"):
-        pytest.skip("LM_TEST_PG_DSN is not set")
-    from logica_mind.stores.postgres import PostgresStore, _TABELA
-    store = PostgresStore(os.environ["LM_TEST_PG_DSN"])
-    store._q(f"TRUNCATE {_TABELA}", fetch="count")
-    return store
+    return disposable_postgres()
 
 
 def test_every_open_endpoint_is_questioned():

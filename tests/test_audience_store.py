@@ -2,7 +2,6 @@
 
 The Postgres half runs when LM_TEST_PG_DSN points to an empty, disposable database."""
 import json
-import os
 import random
 
 import pytest
@@ -15,7 +14,7 @@ from logica_mind.stores.multi import MultiStore
 from logica_mind.stores.privacy import PrivacyStore
 from logica_mind.types import Memory, MemoryLayer
 
-from audience_corpus import ANA, ANA_AUDIENCE, NEWCOMER, OWNER, corpus, rows, visible_ids
+from audience_corpus import ANA, ANA_AUDIENCE, NEWCOMER, OWNER, corpus, disposable_postgres, rows, visible_ids
 
 BACKENDS = ("memory", "sqlite", "sqlite-file", "postgres")
 
@@ -24,13 +23,7 @@ def store_of(kind, tmp_path):
     if kind == "memory":
         return InMemoryStore()
     if kind == "postgres":
-        dsn = os.environ.get("LM_TEST_PG_DSN")
-        if not dsn:
-            pytest.skip("LM_TEST_PG_DSN is not set")
-        from logica_mind.stores.postgres import PostgresStore, _TABELA
-        store = PostgresStore(dsn)
-        store._q(f"TRUNCATE {_TABELA}", fetch="count")
-        return store
+        return disposable_postgres()
     return SQLiteStore(":memory:" if kind == "sqlite" else str(tmp_path / "memory.db"))
 
 

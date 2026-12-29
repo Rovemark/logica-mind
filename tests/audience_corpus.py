@@ -4,6 +4,10 @@ Ana is a common user of the company `casa`. She takes part in the clinic and in 
 Every hidden row carries the word SIGILO in all the places that could reach a screen: text,
 title, session, category, entity, namespace. A test only has to look for that word.
 """
+import os
+
+import pytest
+
 from logica_mind.stores.audience import Audience
 from logica_mind.types import Memory, MemoryLayer
 
@@ -13,6 +17,19 @@ ANA_AUDIENCE = Audience(OWNER, ANA, ("clinica-lumina", "projects/clinica-lumina"
 NEWCOMER = Audience(OWNER, "novata", ())
 
 E, S, G, U = MemoryLayer.EPISODIC, MemoryLayer.SEMANTIC, MemoryLayer.GRAPH, MemoryLayer.USER
+
+
+def disposable_postgres():
+    """An empty Postgres store. The tests that use it share the database, so they run one at a time."""
+    dsn = os.environ.get("LM_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("LM_TEST_PG_DSN is not set")
+    from logica_mind.stores.postgres import PostgresStore, _TABELA
+    store = PostgresStore(dsn)
+    name = store._q("SELECT current_database()", fetch="one")[0]
+    assert "test" in name, f"the table is emptied here, so the database has to be a test one, not {name!r}"
+    store._q(f"TRUNCATE {_TABELA}", fetch="count")
+    return store
 
 
 def _row(name, visible, content, layer=S, ns="astro", tags=(), when="2026-12-01", **md):
