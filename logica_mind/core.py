@@ -321,6 +321,10 @@ class LogicaMind:
         # Alice podia fazer o write de Beatriz parecer duplicado antes mesmo do
         # filtro owner/project ser aplicado.
         dedup_scope = {k: base_meta[k] for k in ("ownerId", "project") if base_meta.get(k)}
+        # What is said to the whole company is not "already known" because one project knows it, and
+        # never replaces the project's own row: whoever is outside the project would read neither.
+        if "ownerId" in dedup_scope and "project" not in dedup_scope:
+            dedup_scope["project"] = None
         if session:
             dedup_scope["session"] = session
         dedup_scope = dedup_scope or None
@@ -1754,8 +1758,8 @@ class LogicaMind:
         # the canonical entity names in play (subjects + objects of valid edges).
         # graph_viz already HAS the node list — passing node_names skips re-reading
         # the whole graph layer here (it was the 2nd full read per request).
-        ents: set = set(node_names) if node_names else set()
-        if not ents:
+        ents: set = set(node_names or ())
+        if node_names is None:   # an empty list is an answer: this graph has no entity
             for ns in namespaces:
                 for e in TemporalGraph(self.store, ns, self.embedder).edges():
                     if e.subject:
