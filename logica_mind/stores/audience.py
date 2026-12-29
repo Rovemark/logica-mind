@@ -79,12 +79,13 @@ def _rule(audience):
             ("not", ("or",
                      ("column", "namespace", ("organismo",)),
                      ("starts", "id", "self-model::"),
-                     ("starts", "content", "Organism signals"),
                      ("text", "source", ("anima-bus",)),
                      ("text", "continuity", ("self-model",)),
                      ("text", "type", _SIGNAL_TYPES))),
             ("or", theirs,
-             ("and", no_project, ("or", author, ("true", COMPANY_MARK), plain))))
+             ("and", no_project, ("or", author, ("true", COMPANY_MARK), plain))),
+            # the text comes last: reading it is what costs, and few rows get this far
+            ("not", ("starts", "content", "Organism signals")))
 
 
 def _column(memory, name):
