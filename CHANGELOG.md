@@ -3,6 +3,28 @@
 All notable changes to Logica Mind. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are date-stamped.
 
+## [0.5.3] - 2026-12-29
+
+### Cada pessoa vê só a memória que é dela
+- O gateway do LogicaOS passa a dizer, assinado, quem está lendo e de quais projetos participa
+  (`X-LogicaOS-Mind-Audience`, `lma-v1`). Quem não administra lê as linhas dos seus projetos, as que
+  escreveu e o conhecimento da empresa. Sem o cabeçalho, nada muda.
+- A regra é uma só (`logica_mind/stores/audience.py`) e roda no banco, antes do limite, da paginação
+  e das contagens, no SQLite, no Postgres e no caminho em Python. Na dúvida, a linha fica escondida.
+- Só respondem as rotas provadas (`logica_mind/web/audience.py`). As que mostram a empresa inteira,
+  como exportar, analisar e sonhar, devolvem 403. Um cabeçalho inválido também: nunca a visão completa.
+- Toda resposta filtrada leva `X-LogicaOS-Mind-Audience-Ack`, e `/api/health` anuncia `audience`,
+  para o gateway recusar um Mind antigo que ignoraria o cabeçalho.
+- O que uma pessoa grava leva o autor resolvido no servidor (`recordedBy`). As marcas `recordedBy` e
+  `companyKnowledge` só valem quando vêm do gateway.
+
+### Corrigido
+- Uma memória com `source` nulo derrubava a biblioteca e a lista de memórias com erro 500.
+- O grafo de uma instalação sem nenhuma entidade respondia 500.
+- Uma nota para a empresa inteira não é mais descartada, nem apaga a linha de um projeto, porque um
+  projeto já dizia o mesmo.
+- Filtro com valor vazio (`None`) quer dizer a mesma coisa em todos os bancos: chave ausente ou nula.
+
 ## [0.5.2] — 2026-08-29
 
 ### Logica Life como memória viva
