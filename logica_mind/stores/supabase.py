@@ -167,7 +167,11 @@ class SupabaseStore(Store):
                 if k.startswith("$"):   # operators ($not): apply_filter in search() applies them
                     continue
                 key = f"metadata->>{k}"   # ->> extracts jsonb as text
-                if isinstance(v, (list, tuple, set)):
+                if v is None:             # the key absent or null, as in matches_filter
+                    params[key] = "is.null"
+                elif isinstance(v, (list, tuple, set)):
+                    if None in v:         # "in" never finds a null: apply_filter in search() decides
+                        continue
                     params[key] = "in.(" + ",".join(self._pgrst_quote(x) for x in v) + ")"
                 else:
                     params[key] = f"eq.{self._pg_text(v)}"
@@ -209,8 +213,8 @@ class SupabaseStore(Store):
         return rank(apply_filter(cands, metadata_filter), query_embedding, query_text, limit)
 
     def _rpc_search(self, namespace, query_embedding, layers, limit, metadata_filter=None) -> List[SearchResult]:
-        # the RPC only knows scalar containment: operators ($not) are applied to its rows here
-        scalar = {k: v for k, v in (metadata_filter or {}).items() if not k.startswith("$")}
+        # the RPC only knows scalar containment: operators ($not) and None are applied to its rows here
+        scalar = {k: v for k, v in (metadata_filter or {}).items() if not k.startswith("$") and v is not None}
         body = {
             "p_namespace": namespace,
             "p_query_embedding": list(query_embedding),

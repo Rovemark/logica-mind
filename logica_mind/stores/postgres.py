@@ -230,8 +230,11 @@ class PostgresStore(Store):
 
         partes, params = [], []
         vetor = "[" + ",".join(f"{float(x):.7g}" for x in query_embedding) + "]"
+        # `+ 0` keeps the HNSW index out: it brings the nearest of the WHOLE table and the rows
+        # outside the view would be dropped after that, leaving almost nothing.
+        perto = "(vec <=> %s::vector) + 0" if self._exact else "vec <=> %s::vector"
         partes.append(f"(SELECT id FROM {_TABELA} WHERE {where} AND vec IS NOT NULL "
-                      "ORDER BY vec <=> %s::vector LIMIT %s)")
+                      f"ORDER BY {perto} LIMIT %s)")
         params += wp + [vetor, self.k_vetorial]
         toks = index_words(query_text) if query_text else []
         if toks:
@@ -325,15 +328,13 @@ class PostgresStore(Store):
                 for f in not_filters(v):
                     sql += " AND NOT COALESCE((TRUE" + PostgresStore._where_meta(f, params) + "), FALSE)"
                 continue
-            if isinstance(v, (list, tuple, set)):
-                vals = list(v)
-                if not vals:
-                    return sql + " AND FALSE"
-                sql += " AND (" + " OR ".join(["metadata @> %s::jsonb"] * len(vals)) + ")"
-                params.extend(json.dumps({k: item}) for item in vals)
-            else:
-                sql += " AND metadata @> %s::jsonb"
-                params.append(json.dumps({k: v}))
+            vals = list(v) if isinstance(v, (list, tuple, set)) else [v]
+            if not vals:
+                return sql + " AND FALSE"
+            # None: the key absent or null, as matches_filter does (`@> {"k": null}` only finds the null)
+            parts = ["metadata->>%s::text IS NULL" if item is None else "metadata @> %s::jsonb" for item in vals]
+            sql += " AND " + (parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")")
+            params.extend(k if item is None else json.dumps({k: item}) for item in vals)
         return sql
 
     def _candidates(self, namespace, layers, metadata_filter=None,

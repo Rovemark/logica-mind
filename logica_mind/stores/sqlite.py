@@ -280,18 +280,15 @@ class SQLiteStore(Store):
             for k, v in metadata_filter.items():
                 if k.startswith("$"):   # operators ($not): apply_filter in search() applies them
                     continue
-                if isinstance(v, (list, tuple, set)):
-                    if not v:
-                        where += " AND 0"
-                        continue
-                    ph = ",".join("?" for _ in v)
-                    where += f" AND json_extract(metadata, '$.' || ?) IN ({ph})"
-                    wparams.append(k)
-                    wparams.extend(list(v))
-                else:
-                    where += " AND json_extract(metadata, '$.' || ?) = ?"
-                    wparams.append(k)
-                    wparams.append(v)
+                # a None in the filter finds the key absent or null, as matches_filter does
+                choices = list(v) if isinstance(v, (list, tuple, set)) else [v]
+                if not choices:
+                    where += " AND 0"
+                    continue
+                where += " AND (" + " OR ".join("json_extract(metadata, '$.' || ?) " + ("IS NULL" if c is None else "= ?")
+                                                for c in choices) + ")"
+                for choice in choices:
+                    wparams += [k] if choice is None else [k, choice]
         # seq (persisted, process-monotonic) then rowid break created_at ties by true insertion order.
         recency = (f"SELECT rowid FROM memories WHERE {where} "
                    "ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ?")
@@ -300,9 +297,11 @@ class SQLiteStore(Store):
         toks = index_words(query_text) if query_text else []
         if self._fts and toks:
             match = " OR ".join('"' + t + '"' + ("" if len(t) < 4 else "*") for t in toks)   # quoted tokens, by beginning
+            inside = f" AND rowid IN (SELECT rowid FROM memories WHERE {where})" if self._exact else ""
             sql = (f"SELECT * FROM memories WHERE {where} AND (rowid IN ({recency}) "
-                   "OR rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?))")
-            params = wparams + wparams + [self.max_candidates, match, self._fts_limit]
+                   f"OR rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?{inside} ORDER BY rank LIMIT ?))")
+            params = (wparams + wparams + [self.max_candidates, match] + (wparams if self._exact else [])
+                      + [self._fts_limit])
         else:
             sql = f"SELECT * FROM memories WHERE {where} ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ?"
             params = wparams + [self.max_candidates]
@@ -740,8 +739,9 @@ class SQLiteStore(Store):
                 continue
             if key not in ("ownerId", "project", "actorId", "memoryScope"):
                 continue
-            sql += f" AND json_extract(metadata,'$.{key}') = ?"
-            params.append(value)
+            sql += f" AND json_extract(metadata,'$.{key}') " + ("IS NULL" if value is None else "= ?")
+            if value is not None:
+                params.append(value)
         sql += " ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ? OFFSET ?"
         params += [limit, offset]
         cur = self._conn.execute(sql, params)

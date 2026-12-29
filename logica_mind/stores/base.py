@@ -211,8 +211,9 @@ def not_filters(value) -> List[dict]:
 def matches_filter(memory: Memory, metadata_filter: Optional[dict]) -> bool:
     """True if the memory's metadata matches every key/value in the filter.
 
-    A list value means "metadata[key] is one of these". Used for scoping recall
-    by session/run or any custom attribute. ``$not`` excludes what matches the
+    A list value means "metadata[key] is one of these", and None means the key says
+    nothing: absent or an explicit null. Used for scoping recall by session/run or any
+    custom attribute. ``$not`` excludes what matches the
     filters under it. Stores that build their own query from the filter skip keys
     starting with "$" there and let this function apply them."""
     if not metadata_filter:
@@ -303,6 +304,9 @@ class Store(ABC):
     """Abstract storage backend."""
 
     name: str = "store"
+    # A view of part of the rows sets this: an index that picks its best rows from the whole table
+    # and only then drops the ones outside the view would answer with almost nothing.
+    _exact: bool = False
 
     @abstractmethod
     def add(self, memories: List[Memory]) -> None:
