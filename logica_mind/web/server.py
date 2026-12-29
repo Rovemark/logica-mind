@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+from . import audience as _audience_gate
+from ..stores.audience import AUTHOR_MARK, COMPANY_MARK, IdInUse, OutsideAudience
 from ..types import MemoryLayer, SearchResult
 from ..stores.base import _tokset
 
@@ -548,6 +550,7 @@ def _spotlight_memories(mind, query, limit, scope=None):
 # in-process API metrics for the Analytics view — the dashboard's server
 # self-measures the requests it serves (count, latency, errors). Reset per process.
 _OPS = {"requests": 0, "errors": 0, "total_ms": 0.0}
+_AUDIENCE_GRAPH_GATE = threading.Semaphore(1)
 
 
 def _storage_unavailable(error) -> bool:
@@ -563,7 +566,7 @@ class _Http400(Exception):
     query param (e.g. limit=abc) returns a clean 400 instead of leaking a 500."""
 
 
-def make_handler(mind, allow_writes: bool = True, token: str = None, *, _personal=None):
+def make_handler(mind, allow_writes: bool = True, token: str = None, *, _personal=None, _audience=None):
     token = token if token is not None else os.environ.get("LOGICA_MIND_TOKEN")
     # The same canonical database is exposed through a restricted namespace view.
     # Shared aggregations, exports, MCP and discovery never see personal partitions.
@@ -575,9 +578,17 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
     # independent delegated-token path; personal memory is unavailable there.
     if hasattr(raw_mind, "store") and callable(getattr(raw_mind, "for_namespace", None)):
         view = copy.copy(raw_mind)
-        view.store = PrivacyStore(raw_mind.store, prefix)
+        shared_store = raw_mind.store
+        if _audience:
+            from ..stores.audience import AudienceStore
+            shared_store = AudienceStore(raw_mind.store, _audience)
+        view.store = PrivacyStore(shared_store, prefix)
         default_ns = prefix + raw_mind.namespace if prefix else raw_mind.namespace
         mind = view.for_namespace(default_ns)
+        if _audience:
+            # Nothing is kept between two requests of a person, so the calculation is made every
+            # time: one at a time in the process, as it already is for the company's graph.
+            mind._viz_gate = mind._viz_quick_gate = _AUDIENCE_GRAPH_GATE
 
     # Bounded per-handler cache: owner/project/namespace never share a result.
     # Single-flight also prevents navigation/remounts from spawning duplicate calls.
@@ -798,6 +809,8 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                 # name changes on rebuild), so only /api and HTML get no-store.
                 if self.path.startswith("/api/") or "text/html" in ctype:
                     self.send_header("Cache-Control", "no-store")
+                if getattr(self, "_audience_ack", None):
+                    self.send_header(_audience_gate.ACK_HEADER, self._audience_ack)
                 self._cors()
                 self.end_headers()
                 self.wfile.write(body)
@@ -914,6 +927,46 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                 self.path, self._body, self._personal_handler = original_path, original_body, original_dispatch
             return True
 
+        def _audience_handler(self, method, path, body=None):
+            """A request with an audience is answered by the same routes over a view of the store
+            that only has the rows of that person. True when the request was answered here."""
+            claim = self.headers.get(_audience_gate.HEADER)
+            if _audience or claim is None:
+                return False
+            audience = _audience_gate.open_claim(
+                claim, token or "", method, self.path,
+                getattr(self, "_request_body_raw", b"")) if self._company_gateway() else None
+            if audience is None:
+                # A person was announced and could not be confirmed: never the unrestricted view.
+                self._json(_audience_gate.INVALID, 403)
+                return True
+            original_body = self._body
+            self._audience_ack = _audience_gate.acknowledgement(token, claim)
+            try:
+                if path not in (_audience_gate.READS if method == "GET" else _audience_gate.WRITES):
+                    self._json(_audience_gate.DENIED, 403)
+                    return True
+                try:
+                    if body is not None:
+                        _audience_gate.check_write(audience, body)
+                    # Re-enter the base factory for the same reason as the personal view below.
+                    delegate = _scoped_handler_factory(raw_mind, allow_writes, token, _audience=audience)
+                except OutsideAudience:
+                    self._json(_audience_gate.FOREIGN, 403)
+                    return True
+                except (AttributeError, ValueError):   # no canonical store able to apply the rule
+                    self._json(_audience_gate.INVALID, 503)
+                    return True
+                if body is not None:
+                    self._body = lambda: body
+                self._audience_handler = lambda *args, **kwargs: False
+                getattr(delegate, "do_" + method)(self)
+            finally:
+                self._body = original_body
+                self._audience_ack = None
+                self.__dict__.pop("_audience_handler", None)
+            return True
+
         def do_POST(self):
             import time as _t
             self._t0 = _t.time()
@@ -943,6 +996,12 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                 # can't mutate memory). Token-less deployments keep loopback trust.
                 return self._json({"error": "unauthorized"}, 401)
             body = self._body()
+            if self._audience_handler("POST", path, body):
+                return
+            if isinstance(body.get("metadata"), dict) and not self._company_gateway():
+                # Who wrote a row, and that it was meant for the whole company, are said by the
+                # gateway alone: they decide who reads it later.
+                body["metadata"] = {k: v for k, v in body["metadata"].items() if k not in (AUTHOR_MARK, COMPANY_MARK)}
             if self._personal_handler("POST", path, body, body):
                 return
             if path == "/api/journal/log":
@@ -1148,7 +1207,14 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                         deleted = target.forget_about(entity, metadata_filter=scope or None, protect_internal=True)
                     self._json({"deleted": deleted, "entity": entity})
                 elif path == "/api/observe_user":
-                    mem = target.observe_user(str(body.get("text", "")))
+                    if _audience:
+                        # The profile of the user is one text for the company; what this person
+                        # observes is a note signed by them, as "/api/add" already does.
+                        created = target.remember(str(body.get("text", "")), layer=MemoryLayer.USER, extract=False,
+                                                  metadata=_write_metadata(body))
+                        mem = created[0] if created else None
+                    else:
+                        mem = target.observe_user(str(body.get("text", "")))
                     self._json({"ok": bool(mem), "id": mem.id if mem else None})
                 elif path == "/api/observe_peer":
                     observer, observed, text = (str(body.get(k) or "").strip() for k in ("observer", "observed", "text"))
@@ -1341,6 +1407,12 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                     self._json({"error": "not found"}, 404)
             except _Http400 as e:
                 self._json({"error": str(e)}, 400)
+            except IdInUse:
+                # The same answer as for a key of theirs: it does not say whose the other row is.
+                self._json({"ok": False, "code": "MEMORY_IDEMPOTENCY_CONFLICT",
+                            "error": "idempotency key already used with different content"}, 409)
+            except OutsideAudience:
+                self._json(_audience_gate.FOREIGN, 403)
             except Exception as e:
                 self._memory_failure(e)
 
@@ -1349,6 +1421,8 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
             self._t0 = _t.time()
             parsed = urlparse(self.path)
             path, qs = parsed.path, parse_qs(parsed.query)
+            if self._audience_handler("GET", path):
+                return
             if self._personal_handler("GET", path, {k: first(qs, k) for k in qs}):
                 return
             try:
@@ -1743,8 +1817,10 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                     stats = mind.store.session_stats(None if is_all else ns, _lim, _off)
                     # names come straight from the persisted file (instant); the Claude-title
                     # refresh runs in the BACKGROUND so the list never blocks on a cold scan.
-                    session_names = _load_session_names(mind.store)
-                    _kick_claude_capture(mind.store, {e["id"] for e in stats})
+                    # The file of names has no owner nor project: a person reads the rows' own title.
+                    session_names = {} if _audience else _load_session_names(mind.store)
+                    if not _audience:
+                        _kick_claude_capture(mind.store, {e["id"] for e in stats})
                     out = []
                     for e in stats:
                         sid = e["id"]
@@ -2154,6 +2230,8 @@ def make_handler(mind, allow_writes: bool = True, token: str = None, *, _persona
                         private_supported = False
                     _h = {"ok": True, "store": getattr(mind.store, "name", "?"),
                           "memoryScopes": ["shared"] + (["personal"] if private_supported else [])}
+                    if private_supported:   # the same canonical store that can apply the audience rule
+                        _h["audience"] = _audience_gate.VERSION
                     # Também prova o backend efetivo sem consultar o banco. Em
                     # appliance novo, uma dependência Postgres ausente fazia o
                     # launcher cair para SQLite e ainda devolver health 200; o
